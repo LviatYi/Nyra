@@ -148,6 +148,7 @@ pub(super) struct ActionMenu {
     pub(super) progress: f32,
     away_time: f32,
     dismissed_until_leave: bool,
+    pressed: Option<usize>,
 }
 
 impl Default for ActionMenu {
@@ -156,6 +157,7 @@ impl Default for ActionMenu {
             progress: 0.0,
             away_time: CLOSE_DELAY,
             dismissed_until_leave: false,
+            pressed: None,
         }
     }
 }
@@ -212,6 +214,7 @@ pub(super) fn update_menu(
     *escape_was_down = escape_down;
 
     if !active {
+        menu.pressed = None;
         menu.progress = 0.0;
         menu.away_time = CLOSE_DELAY;
         menu.dismissed_until_leave = false;
@@ -238,17 +241,20 @@ pub(super) fn update_menu(
             (menu.progress - step).max(0.0)
         };
 
-        if mouse.just_pressed(MouseButton::Left)
-            && over_menu
-            && let Some(cursor) = cursor
-        {
+        let row = cursor.filter(|_| over_menu).and_then(|cursor| {
             let local_y = cursor.y - center.y + WINDOW_HEIGHT as f32 * 0.5;
-            if local_y < WINDOW_HEIGHT as f32 + list_height * menu.progress {
-                let row_y = local_y - WINDOW_HEIGHT as f32 + (1.0 - menu.progress) * list_height;
-                if let Some(action) = actions.0.get((row_y / ITEM_HEIGHT) as usize) {
-                    requests.write(action.request);
-                }
-            }
+            let row_y = local_y - WINDOW_HEIGHT as f32 + (1.0 - menu.progress) * list_height;
+            (row_y < list_height).then_some((row_y / ITEM_HEIGHT) as usize)
+        });
+        if mouse.just_pressed(MouseButton::Left) {
+            menu.pressed = row;
+        }
+        if mouse.just_released(MouseButton::Left)
+            && let Some(index) = menu.pressed.take()
+            && row == Some(index)
+            && let Some(action) = actions.0.get(index)
+        {
+            requests.write(action.request);
         }
     }
 

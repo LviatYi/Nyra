@@ -14,6 +14,7 @@ use crate::{
 };
 use bevy::{
     app::AppExit,
+    ecs::system::NonSendMarker,
     input::mouse::{MouseScrollUnit, MouseWheel},
     prelude::*,
     render::{
@@ -63,6 +64,7 @@ fn launch(path: &Path, index: Option<usize>, debug: DebugOptions) -> Result<(), 
 }
 
 pub fn enter(
+    _main_thread: NonSendMarker,
     mut requests: MessageReader<Request>,
     state: Res<ActiveJobState>,
     entry: Res<Entry>,
@@ -382,6 +384,7 @@ fn execute(
 }
 
 fn process(
+    _main_thread: NonSendMarker,
     mut commands: Commands,
     mut state: ResMut<Editor>,
     entry: Res<Entry>,
