@@ -5,8 +5,7 @@ import {loadProject} from "./project";
 import distribution from "./bun.json";
 import {createContext as createSdkContext, type NyraContext, type StrategyStore, type StoredValue} from "./sdk";
 
-const protocolVersion = 8;
-const args = process.argv.slice(2);
+const protocolVersion = 9;
 type Project = Awaited<ReturnType<typeof loadProject>>;
 let project: Project;
 const exit: (code: number) => never = process.exit.bind(process);
@@ -43,16 +42,16 @@ function writeMessage(message: object): void {
     }
 }
 
-function readLine(): string {
+function readLine(limit = 16 * 1024): string {
     while (true) {
         const newline = input.indexOf(10);
         if (newline !== -1) {
-            if (newline > 16 * 1024) throw new Error("Host message exceeds 16 KiB");
+            if (newline > limit) throw new Error(`Host message exceeds ${limit} bytes`);
             const line = input.subarray(0, newline).toString("utf8");
             input = input.subarray(newline + 1);
             return line.replace(/\r$/, "");
         }
-        if (input.length > 16 * 1024) throw new Error("Host message exceeds 16 KiB");
+        if (input.length > limit) throw new Error(`Host message exceeds ${limit} bytes`);
         const bytesRead = readSync(0, readBuffer, 0, readBuffer.length, null);
         if (bytesRead === 0) throw new Error("Host input channel has been closed");
         input = Buffer.concat([input, readBuffer.subarray(0, bytesRead)]);
@@ -113,12 +112,12 @@ function receive(): any {
         const message = JSON.parse(readLine());
         if (message?.version !== protocolVersion) throw new Error("Unexpected protocol version");
         if (message.event !== "invoke") return message;
-        const {index, callback, invocationId, payload, runId} = message;
+        const {binding, callback, invocationId, payload, runId, nextRequestId} = message;
         const reply = {version: protocolVersion, event: "returned", invocationId};
         const parent = activeRun;
-        activeRun = callback === "execute" ? {runId, nextRequestId: 1} : undefined;
+        activeRun = callback === "execute" ? {runId, nextRequestId} : undefined;
         try {
-            const value = project.invoke(index, callback, payload, activeRun && createContext(activeRun));
+            const value = project.invoke(binding, payload, activeRun && createContext(activeRun));
             writeMessage({...reply, value});
         } catch (error) {
             writeMessage({...reply, error: errorText(error)});
@@ -168,28 +167,25 @@ function createContext(session: RunSession): NyraContext {
     });
 }
 
-async function runRunner([entry, script]: string[], pause: boolean): Promise<void> {
+async function runRunner(): Promise<void> {
     try {
         if (Bun.version !== distribution.version) {
             throw new Error(`Expected bundled Bun ${distribution.version}, got ${Bun.version}`);
         }
-        project = await loadProject(entry, script, createStorage, pause);
+        const message = JSON.parse(readLine(1024 * 1024));
+        if (message.version !== protocolVersion || message.event !== "load") throw new Error("Invalid host handshake");
+        project = await loadProject(message.bindings, message.standalone ? undefined : createStorage, message.pause);
     } catch (error) {
         writeMessage({version: protocolVersion, event: "startupFailed", error: errorText(error)});
         exit(1);
     }
-    writeMessage({
-        version: protocolVersion, event: "registered", strategies: project.strategies,
-        timeoutMs: project.timeoutMs,
-    });
+    writeMessage({version: protocolVersion, event: "ready"});
     if (receive().event !== "shutdown") throw new Error("Unexpected host command");
     writeMessage({version: protocolVersion, event: "stopped"});
 }
 
 try {
-    const handshake = readLine();
-    if (handshake !== "start" && handshake !== "start-brk") throw new Error("Invalid host handshake");
-    await runRunner(args, handshake === "start-brk");
+    await runRunner();
 } catch (error) {
     fatal(error);
 }

@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 /// A physical pixel coordinate in the Windows virtual screen coordinate space.
-#[derive(Deserialize, Serialize, TS)]
+#[derive(Clone, Deserialize, Serialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ScreenPoint {
     /// Horizontal physical pixel coordinate.
@@ -68,7 +68,7 @@ pub struct ClickInput {
 }
 
 /// Options for repeating a click action.
-#[derive(Deserialize, Serialize, TS)]
+#[derive(Clone, Deserialize, Serialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ClickRepeatOption {
     pub count: u32,

@@ -69,6 +69,7 @@ impl JobRuntimeState {
 pub(crate) struct JobManager {
     jobs: Vec<JobRuntimeState>,
     eligible: Vec<usize>,
+    hidden: std::collections::BTreeSet<usize>,
     rotation_at: Option<Duration>,
     suspended_interval: Option<(usize, Duration)>,
 }
@@ -134,7 +135,9 @@ impl JobManager {
         {
             self.rotation_at = None;
             if let Some((index, remaining)) = self.suspended_interval.take() {
-                if matches!(config.0.jobs.get(index), Some(Job::Interval { .. })) {
+                if !self.hidden.contains(&index)
+                    && matches!(config.0.jobs.get(index), Some(Job::Interval { .. }))
+                {
                     return JobUpdate::Replace(Some(ActiveJob {
                         current_index: index,
                         started_at: now,
@@ -158,6 +161,12 @@ impl JobManager {
                 JobUpdate::Unchanged
             };
         };
+        if self.hidden.contains(&active_job.current_index) {
+            let next = self
+                .select_next(config, now, None)
+                .map(|index| self.create_job(config, index, now));
+            return JobUpdate::Replace(next);
+        }
         if active_job.ends_at.is_some_and(|ends_at| now < ends_at) {
             return JobUpdate::Unchanged;
         }
@@ -199,7 +208,9 @@ impl JobManager {
             .enumerate()
             // Do not repeat the current job while another job is eligible.
             .filter_map(|(index, job)| match job {
-                Job::Interval { interval, .. } if Some(index) != completed_index => {
+                Job::Interval { interval, .. }
+                    if Some(index) != completed_index && !self.hidden.contains(&index) =>
+                {
                     Some((index, *interval))
                 }
                 _ => None,
@@ -236,7 +247,10 @@ pub(super) fn apply_updates(
 ) {
     let mut updates = runner.updates.lock().unwrap();
     manager.eligible.clear();
-    manager.eligible.extend(updates.eligible.iter().copied());
+    manager.hidden.clone_from(&updates.hidden);
+    manager
+        .eligible
+        .extend(updates.eligible.difference(&updates.hidden).copied());
     for (index, text) in updates.tip_text.drain() {
         if jobs.0.jobs[index].tip().text != text {
             jobs.0.jobs[index].tip_mut().text = text;

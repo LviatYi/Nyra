@@ -244,12 +244,19 @@ pub(super) fn update_menu(
     }
 
     let menu_open = active && menu.progress > 0.0;
-    let mut bindings = Vec::new();
-    // Reaction follows the tip's lifetime, independently of menu visibility.
+    let mut bindings: Vec<_> = jobs
+        .0
+        .jobs
+        .iter()
+        .filter_map(|job| job.tip().reaction.as_ref())
+        .filter(|reaction| reaction.global)
+        .map(|reaction| reaction.hotkey)
+        .collect();
     if let Some(reaction) = state
         .current_index()
         .and_then(|index| jobs.0.jobs.get(index))
         .and_then(|job| job.tip().reaction.as_ref())
+        .filter(|reaction| !reaction.global)
     {
         bindings.push(reaction.hotkey);
     }

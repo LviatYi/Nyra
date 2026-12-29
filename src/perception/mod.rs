@@ -511,13 +511,13 @@ pub fn record_condition(
             _ => &window.title,
         };
         (
-            format!("{{mode: \"window\", title: {title:?}}}"),
+            serde_json::json!({"mode": "window", "title": title}),
             relative_region.x,
             relative_region.y,
         )
     } else {
         (
-            format!("{{mode: \"fullScreen\", monitorName: {monitor_name:?}}}"),
+            serde_json::json!({"mode": "fullScreen", "monitorName": monitor_name}),
             region.x,
             region.y,
         )
@@ -526,10 +526,12 @@ pub fn record_condition(
     let Some(template_path) = template_path else {
         let text = text::preview(template, region.width, region.height)?;
         println!("[Perception] OCR: {text:?}");
-        println!(
-            "countdown: {{\n    kind: \"text\",\n    target: {target_source},\n    region: {{x: {position_x}, y: {position_y}, width: {}, height: {}}},\n    pollIntervalMs: {DEFAULT_POLL_INTERVAL_MS},\n}},",
-            region.width, region.height
-        );
+        let condition = serde_json::json!({
+            "kind": "text", "target": target_source,
+            "region": {"x": position_x, "y": position_y, "width": region.width, "height": region.height},
+            "pollIntervalMs": DEFAULT_POLL_INTERVAL_MS
+        });
+        println!("{condition:#}");
         return Ok(());
     };
     let template_directory = template_path
@@ -569,13 +571,17 @@ pub fn record_condition(
         )
     })?;
     let template = template_path.to_string_lossy();
+    let condition = serde_json::json!({
+        "kind": "image", "target": target_source,
+        "search": {"kind": "position", "position": {"x": position_x, "y": position_y}},
+        "template": template, "threshold": DEFAULT_THRESHOLD, "pollIntervalMs": DEFAULT_POLL_INTERVAL_MS
+    });
     println!(
-        "[Perception] Image: {}\nCopy this condition into your script's before option (template path is relative to the TypeScript project directory):\n{{\n    kind: \"image\",\n    target: {target_source},\n    search: {{kind: \"position\", position: {{x: {position_x}, y: {position_y}}}}},\n    template: {template:?},\n    threshold: {DEFAULT_THRESHOLD},\n    pollIntervalMs: {DEFAULT_POLL_INTERVAL_MS},\n}}",
+        "[Perception] Image: {}\n{condition:#}",
         template_path.display()
     );
-    println!(
-        "[Perception] To search the primary screen at an unknown scale instead:\n{{kind: \"image\", template: {template:?}, scaleInvariant: true}}"
-    );
+    let scaled = serde_json::json!({"kind": "image", "template": template, "scaleInvariant": true});
+    println!("[Perception] Search the primary screen at an unknown scale:\n{scaled:#}");
     Ok(())
 }
 
@@ -605,7 +611,7 @@ fn window_bounds(window: &xcap::Window) -> Result<WindowBounds, String> {
     })
 }
 
-fn validate_condition(condition: &ConditionConfig) -> Result<(), String> {
+pub(crate) fn validate_condition(condition: &ConditionConfig) -> Result<(), String> {
     if condition
         .threshold
         .is_some_and(|threshold| !(0.0..=1.0).contains(&threshold) || !threshold.is_finite())
@@ -638,7 +644,7 @@ fn validate_condition(condition: &ConditionConfig) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_target(target: &CaptureTarget) -> Result<(), String> {
+pub(crate) fn validate_target(target: &CaptureTarget) -> Result<(), String> {
     match target {
         CaptureTarget::FullScreen { monitor_name } => {
             if monitor_name

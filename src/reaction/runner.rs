@@ -13,7 +13,7 @@ use std::{
 
 use crate::controller::events::{EventSource, Signal, Updates};
 use crate::job::Jobs;
-use crate::strategy::{Declaration, Hook, Registry};
+use crate::strategy::{Hook, Operation, Project, Registry, StepAction};
 use bevy::prelude::Resource;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -55,10 +55,8 @@ enum WorkerEvent {
     deny_unknown_fields
 )]
 enum RunnerMessage {
-    Registered {
+    Ready {
         version: u32,
-        strategies: Vec<Declaration>,
-        timeout_ms: Option<u64>,
     },
     Returned {
         version: u32,
@@ -108,7 +106,6 @@ impl Drop for ManagedProcess {
     }
 }
 
-/// A Bun process preloaded with every configured macro and kept for the Bevy app lifetime.
 #[derive(Resource)]
 pub struct ReactionRunner {
     pub(crate) updates: Arc<Mutex<Updates>>,
@@ -130,7 +127,7 @@ impl ReactionRunner {
         let executable = std::env::current_exe()
             .map_err(|error| format!("Unable to locate Nyra installation directory: {error}"))?;
         let runtime_dir = executable.parent().unwrap().join("runtime");
-        let entry = entry.to_path_buf();
+        let project = Project::load(entry, script.as_deref())?;
         let cwd = entry
             .parent()
             .ok_or("Expected a project file")?
@@ -149,7 +146,7 @@ impl ReactionRunner {
             "bunfig.toml",
         ] {
             let path = runtime_dir.join(name);
-            if !path.is_file() {
+            if !project.bindings.is_empty() && !path.is_file() {
                 return Err(format!(
                     "Missing runtime file {} distributed with Nyra, please reinstall",
                     path.display()
@@ -171,8 +168,7 @@ impl ReactionRunner {
                 let result = run_worker(
                     &runtime_dir,
                     &cwd,
-                    &entry,
-                    script.as_deref(),
+                    project,
                     event_rx,
                     worker_events,
                     &worker_status,
@@ -218,7 +214,7 @@ impl ReactionRunner {
             Err(_) => {
                 let _ = event_tx.send(WorkerEvent::Command(WorkerCommand::Shutdown));
                 let _ = worker.join();
-                Err("Waiting for resident Bun initialization timed out".into())
+                Err("Strategy initialization timed out".into())
             }
         }
     }
@@ -230,9 +226,7 @@ impl ReactionRunner {
     pub fn start(&mut self, strategy_id: &str) -> Result<String, String> {
         self.poll();
         if self.is_busy() {
-            return Err(
-                "A TS script is already running or cleaning up, this trigger is rejected".into(),
-            );
+            return Err("Another reaction is running or cleaning up".into());
         }
         let events = self
             .events
@@ -251,8 +245,8 @@ impl ReactionRunner {
             strategy_id: strategy_id.to_owned(),
         })) {
             self.status.lock().unwrap().state =
-                RunState::Failed(format!("Unable to trigger resident Bun: {error}"));
-            return Err(format!("Unable to trigger resident Bun: {error}"));
+                RunState::Failed(format!("Unable to start reaction: {error}"));
+            return Err(format!("Unable to start reaction: {error}"));
         }
         Ok(run_id)
     }
@@ -318,8 +312,7 @@ impl Drop for ReactionRunner {
 fn run_worker(
     runtime_dir: &Path,
     cwd: &Path,
-    entry: &Path,
-    script: Option<&Path>,
+    project: Project,
     event_rx: mpsc::Receiver<WorkerEvent>,
     event_tx: mpsc::SyncSender<WorkerEvent>,
     status: &Mutex<RunStatus>,
@@ -330,12 +323,25 @@ fn run_worker(
     impressions: &crate::perception::ImpressionStore,
     startup: &mpsc::SyncSender<Result<Jobs, String>>,
 ) -> Result<(), String> {
+    if project.bindings.is_empty() {
+        return host::Host {
+            input: &None,
+            events: &event_rx,
+            status,
+            cancelled,
+            cwd,
+            impressions,
+            updates,
+            debug,
+        }
+        .run(project, interactive, startup);
+    }
     let mut bun_config = std::ffi::OsString::from("--config=");
     bun_config.push(runtime_dir.join("bunfig.toml"));
     let mut command = Command::new(runtime_dir.join("bun.exe"));
     if let Some(flag) = debug.inspector {
         eprintln!(
-            "[Debug] Local Bun inspector enabled. SDK actions are simulated and storage changes are discarded."
+            "[Debug] Local Bun inspector enabled. Native steps and SDK actions are simulated and storage changes are discarded."
         );
         command.arg(format!("{flag}=127.0.0.1:6499"));
     }
@@ -345,8 +351,6 @@ fn run_worker(
         .arg(bun_config)
         .arg("run")
         .arg(runtime_dir.join("runner.ts"))
-        .arg(entry)
-        .args(script)
         .current_dir(cwd)
         .env_remove("NODE_OPTIONS")
         .env_remove("BUN_OPTIONS")
@@ -396,16 +400,16 @@ fn run_worker(
         .spawn(move || read_output(stderr, true, event_tx))
         .map_err(|error| format!("Unable to read Bun stderr: {error}"))?;
 
-    let handshake = if debug.inspector == Some("--inspect-brk") {
-        "start-brk\n"
-    } else {
-        "start\n"
-    };
-    input_tx
-        .as_ref()
-        .unwrap()
-        .try_send(handshake.as_bytes().to_vec())
-        .map_err(|error| format!("Unable to initialize Bun channel: {error}"))?;
+    send_json(
+        &input_tx,
+        json!({
+            "version": PROTOCOL_VERSION,
+            "event": "load",
+            "bindings": project.bindings,
+            "standalone": project.standalone,
+            "pause": debug.inspector == Some("--inspect-brk"),
+        }),
+    )?;
 
     let loop_result = host::Host {
         input: &input_tx,
@@ -417,7 +421,7 @@ fn run_worker(
         updates,
         debug,
     }
-    .run(script.is_some(), interactive, startup);
+    .run(project, interactive, startup);
 
     drop(event_rx);
     drop(input_tx.take());
@@ -454,9 +458,14 @@ fn send_json(
         .map_err(|error| format!("Failed to send resident Bun command: {error}"))
 }
 
+enum NativeOperation {
+    Sdk(SdkInstruction),
+    Step { id: String, action: StepAction },
+}
+
 struct NativeCall {
     run_id: String,
-    instruction: SdkInstruction,
+    operation: NativeOperation,
     started_at: Instant,
     timeout: Duration,
 }
@@ -490,7 +499,14 @@ impl NativeActions {
                         base_dir: &base_dir,
                         impressions: &store,
                     };
-                    let result = execute_instruction(&execution, &call.run_id, call.instruction);
+                    let result = match call.operation {
+                        NativeOperation::Sdk(instruction) => {
+                            execute_instruction(&execution, &call.run_id, instruction)
+                        }
+                        NativeOperation::Step { id, action } => {
+                            execute_step(&execution, &call.run_id, &id, action)
+                        }
+                    };
                     if reply.send(result).is_err() {
                         break;
                     }
@@ -522,6 +538,46 @@ impl Drop for NativeActions {
             let _ = worker.join();
         }
     }
+}
+
+fn execute_step(
+    execution: &SdkExecution<'_>,
+    run_id: &str,
+    id: &str,
+    action: StepAction,
+) -> Result<(), String> {
+    use super::sdk_types::{ActionStep, ClickInput, DragInput, InputAction, LogInput};
+    execution.check()?;
+    let action = match action {
+        StepAction::Delay { duration_ms } => {
+            return execution.delay(Duration::from_millis(duration_ms));
+        }
+        StepAction::Wait { condition } => {
+            return super::action::wait_condition(execution, condition);
+        }
+        StepAction::Click { position, repeat } => InputAction::Click(ClickInput {
+            point: position,
+            repeat,
+        }),
+        StepAction::Drag {
+            from,
+            to,
+            duration_ms,
+        } => InputAction::Drag(DragInput {
+            from,
+            to,
+            duration_ms,
+        }),
+        StepAction::Log { message } => InputAction::Log(LogInput { message }),
+        StepAction::Script { .. } => return Err("Unexpected script on native worker".into()),
+    };
+    let step = ActionStep {
+        before: None,
+        action,
+        after: None,
+        message: None,
+    };
+    super::execute_action(execution, run_id, &format!("Step {id}"), step)
 }
 
 fn execute_instruction(

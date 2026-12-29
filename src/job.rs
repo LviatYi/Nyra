@@ -42,6 +42,7 @@ impl Job {
 
 #[derive(Debug)]
 pub struct TipReaction {
+    pub global: bool,
     pub hotkey: HotKey,
     pub id: String,
 }

@@ -1,0 +1,15 @@
+{
+  "id": "scout",
+  "name": "侦察",
+  "trigger": { "kind": "interval", "seconds": 10 },
+  "hotkey": "Ctrl+Alt+R",
+  "tip": {
+    "text": { "module": "./scripts/scout.ts", "export": "tipText" },
+    "color": "#33E078"
+  },
+  "onStart": { "module": "./scripts/scout.ts", "export": "onStart" },
+  "steps": [
+    { "id": "scout", "kind": "script", "module": "./scripts/scout.ts" }
+  ],
+  "onCompleted": { "module": "./scripts/scout.ts", "export": "onCompleted" }
+}

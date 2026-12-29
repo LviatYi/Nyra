@@ -35,7 +35,7 @@ fn main() -> ExitCode {
         .any(|arg| arg == "--help" || arg == "-h")
     {
         println!(
-            "Usage:\n  nyra.exe [project.ts | project.mts] [--run-strategy id | --run-script script.ts] [--watch-seconds N] [--trace] [--inspect | --inspect-brk]\n  nyra.exe --perception-record template.png [--window-title title-or-app.exe | --process-name app.exe | --screen]\n  nyra.exe --perception-text [--window-title title-or-app.exe | --screen]\n\nLoads nyra.ts from the working directory by default. Only open trusted projects. --trace logs strategy scheduling. --inspect and --inspect-brk enable local Bun debugging and simulate SDK actions without persisting storage. --watch-seconds prints changes without an overlay, optionally after running a strategy. Script and template paths are relative to the project directory. Window selectors match executable filenames first, then window titles; --process-name is an alias for --window-title. Perception recording selects a region on the primary monitor, saves a PNG and prints condition parameters to paste into a script; --screen records absolute screen coordinates. --perception-text previews local OCR and prints a TypeScript observation without saving an image."
+            "Usage:\n  nyra.exe [strategy.json | directory] [--run-strategy id | --run-script script.ts] [--watch-seconds N] [--trace] [--inspect | --inspect-brk]\n  nyra.exe --perception-record template.png [--window-title title-or-app.exe | --process-name app.exe | --screen]\n  nyra.exe --perception-text [--window-title title-or-app.exe | --screen]\n\nLoads strategy.json from the working directory by default. Only open trusted projects. --trace logs strategy scheduling. --inspect and --inspect-brk simulate native steps and SDK actions, enabling local Bun debugging for TS modules without persisting storage. --watch-seconds prints changes without an overlay, optionally after running a strategy. Script and template paths are relative to the project directory. Window selectors match executable filenames first, then window titles; --process-name is an alias for --window-title. Perception recording selects a region on the primary monitor, saves a PNG and prints condition parameters as JSON; --screen records absolute screen coordinates. --perception-text previews local OCR and prints a JSON observation without saving an image."
         );
         return ExitCode::SUCCESS;
     }
@@ -123,15 +123,17 @@ fn launch() -> Result<(), String> {
             project_path = Some(PathBuf::from(arg));
         }
     }
-    let entry = std::path::absolute(project_path.unwrap_or_else(|| PathBuf::from("nyra.ts")))
-        .map_err(|error| error.to_string())?;
-    for path in std::iter::once(&entry).chain(script.iter()) {
-        if !matches!(
-            path.extension().and_then(|ext| ext.to_str()),
-            Some("ts" | "mts")
-        ) {
-            return Err(format!("Expected a .ts or .mts file: {}", path.display()));
-        }
+    let mut entry =
+        std::path::absolute(project_path.unwrap_or_else(|| PathBuf::from("strategy.json")))
+            .map_err(|error| error.to_string())?;
+    if entry.is_dir() {
+        entry.push("strategy.json");
+    }
+    if entry.extension().and_then(|ext| ext.to_str()) != Some("json") {
+        return Err(format!(
+            "Expected a strategy JSON file: {}",
+            entry.display()
+        ));
     }
     let base_dir = entry.parent().ok_or("Expected a project file")?;
     let impressions = perception::ImpressionStore::open(base_dir.join(".nyra-impressions.json"));
@@ -165,24 +167,29 @@ fn watch_tip_text(
     duration: std::time::Duration,
 ) -> Result<(), String> {
     let mut texts: Vec<_> = jobs.jobs.iter().map(|job| job.tip().text.clone()).collect();
-    for (index, text) in runner.updates.lock().unwrap().tip_text.drain() {
-        texts[index] = text;
-    }
-    for (index, text) in texts.iter().enumerate() {
-        println!("[{index}] {text}");
-    }
+    let mut shown = vec![false; texts.len()];
     let start = std::time::Instant::now();
     while start.elapsed() < duration {
         runner.poll();
         if let RunState::Failed(error) = runner.status().state {
             return Err(error);
         }
-        for (index, text) in runner.updates.lock().unwrap().tip_text.drain() {
+        let mut updates = runner.updates.lock().unwrap();
+        for (index, text) in updates.tip_text.drain() {
             if texts[index] != text {
-                println!("[{index}] {text}");
                 texts[index] = text;
+                shown[index] = false;
             }
         }
+        for (index, text) in texts.iter().enumerate() {
+            if updates.hidden.contains(&index) {
+                shown[index] = false;
+            } else if !shown[index] {
+                println!("[{index}] {text}");
+                shown[index] = true;
+            }
+        }
+        drop(updates);
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
     Ok(())

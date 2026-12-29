@@ -9,7 +9,6 @@ import type {
     NyraContext as NativeContext,
     Region,
     ScreenPoint,
-    TextObservation,
 } from "./context";
 
 export type {
@@ -39,16 +38,12 @@ export interface StrategyStore {
 }
 
 export interface StrategyState {
+    readonly strategyId: string;
     readonly storage: StrategyStore;
 }
 
-export type StrategyContext = NyraContext & StrategyState;
-
-export type Observation = UiCondition | TextObservation;
-
-export function text(options: Omit<TextObservation, "kind">): TextObservation {
-    return {...options, kind: "text"};
-}
+export type StepContext = NyraContext & StrategyState & { readonly stepId: string };
+export type ScriptStep = (ctx: StepContext) => boolean | void;
 
 export type ObservationStatus = "matched" | "notMatched" | "unknown" | "error";
 
@@ -56,54 +51,6 @@ export type ObservationEvent =
     | { kind: "condition"; name: string; status: ObservationStatus; previous: boolean | null; capturedAt: number }
     | { kind: "text"; name: string; capturedAt: number; status: "read"; text: string }
     | { kind: "text"; name: string; capturedAt: number; status: "empty" | "unknown" | "error"; text: null };
-
-interface Interval {
-    kind: "interval";
-    seconds: number;
-    showTime: number;
-}
-
-export interface Strategy {
-    id: string;
-    trigger: Interval | UiCondition;
-    tipText: string | ((state: StrategyState) => string);
-
-    observations?: Readonly<Record<string, Observation>>;
-    timerMs?: number;
-    tipRefreshMs?: number;
-
-    onStart?(ctx: StrategyState): void;
-    onObservation?(ctx: StrategyState, event: ObservationEvent): void;
-    onTimer?(ctx: StrategyState, event: {elapsedMs: number}): void;
-    onSelected?(ctx: StrategyState, event: {runId: string}): void | false;
-    onCompleted?(ctx: StrategyState, event: {runId: string}): void;
-    onFailed?(ctx: StrategyState, event: {runId: string; error: string}): void;
-    onStop?(ctx: StrategyState): void;
-
-    color?: string;
-    icon?: string;
-    reaction?: {
-        hotkey: string;
-        execute(ctx: StrategyContext): void;
-    };
-}
-
-export interface NyraProject {
-    strategies: readonly Strategy[];
-    timeoutMs?: number;
-}
-
-export function defineNyra(project: NyraProject): NyraProject {
-    return project;
-}
-
-export function defineStrategy(strategy: Strategy): Strategy {
-    return strategy;
-}
-
-export function interval(seconds: number, showTime = seconds): Interval {
-    return {kind: "interval", seconds, showTime};
-}
 
 /** Undefined inherits the context default; null explicitly disables a phase. */
 export interface ActionOptions {

@@ -1,12 +1,17 @@
 use crate::{
     controller::events::ObservationCondition,
     job::{Job, Jobs, Tip, TipReaction, is_valid_tip_color, parse_hotkey},
-    reaction::sdk_types::UiCondition,
+    perception::{self, types::TextObservation},
+    reaction::sdk_types::{ClickRepeatOption, ScreenPoint, UiCondition},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Hook {
     OnStart,
@@ -17,41 +22,139 @@ pub(crate) enum Hook {
     OnCompleted,
     OnFailed,
     TipText,
+    Visible,
     OnStop,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Script {
+    module: String,
+    export: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum TipText {
+    Static(String),
+    Dynamic(Script),
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Presentation {
+    text: Option<TipText>,
+    visible: Option<Script>,
+    refresh_ms: Option<u64>,
+    color: Option<String>,
+    icon: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
 enum Trigger {
-    Interval {
-        kind: IntervalKind,
-        seconds: u64,
-        #[serde(rename = "showTime")]
-        show_time: u64,
-    },
+    Schedule(Schedule),
     Condition(UiCondition),
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-enum IntervalKind {
-    Interval,
+#[derive(Deserialize, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum Schedule {
+    Interval {
+        seconds: u64,
+        show_time: Option<u64>,
+    },
+    Hotkey {
+        key: String,
+    },
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
+struct Step {
+    id: String,
+    #[serde(flatten)]
+    action: StepAction,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub(crate) enum StepAction {
+    Click {
+        position: ScreenPoint,
+        repeat: Option<ClickRepeatOption>,
+    },
+    Drag {
+        from: ScreenPoint,
+        to: ScreenPoint,
+        duration_ms: u64,
+    },
+    Delay {
+        duration_ms: u64,
+    },
+    Wait {
+        condition: UiCondition,
+    },
+    Log {
+        message: String,
+    },
+    Script {
+        module: String,
+        export: Option<String>,
+    },
+}
+
+#[derive(Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Declaration {
     id: String,
-    trigger: Trigger,
-    callbacks: BTreeSet<Hook>,
-    tip_text: Option<String>,
-    tip_refresh_ms: Option<u64>,
-    timer_ms: Option<u64>,
+    name: Option<String>,
+    trigger: Option<Trigger>,
+    hotkey: Option<String>,
+    #[serde(default)]
+    tip: Presentation,
+    #[serde(default)]
+    steps: Vec<Step>,
     #[serde(default)]
     observations: BTreeMap<String, ObservationCondition>,
-    hotkey: Option<String>,
-    color: Option<String>,
-    icon: Option<String>,
+    timer_ms: Option<u64>,
+    on_start: Option<Script>,
+    on_observation: Option<Script>,
+    on_timer: Option<Script>,
+    on_selected: Option<Script>,
+    on_completed: Option<Script>,
+    on_failed: Option<Script>,
+    on_stop: Option<Script>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Collection {
+    strategies: Vec<Declaration>,
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Binding {
+    strategy_id: String,
+    module: String,
+    export: String,
+}
+
+#[derive(Clone)]
+pub(crate) enum Operation {
+    Native(StepAction),
+    Script(usize),
 }
 
 pub(crate) struct Strategy {
@@ -59,13 +162,14 @@ pub(crate) struct Strategy {
     pub observations: BTreeMap<String, ObservationCondition>,
     pub timer_ms: Option<u64>,
     pub tip_refresh_ms: Option<u64>,
-    pub callbacks: BTreeSet<Hook>,
+    pub callbacks: BTreeMap<Hook, usize>,
+    pub steps: Vec<(String, Operation)>,
     pub text: String,
 }
 
 impl Strategy {
     pub fn has(&self, hook: Hook) -> bool {
-        self.callbacks.contains(&hook)
+        self.callbacks.contains_key(&hook)
     }
 }
 
@@ -75,141 +179,316 @@ pub(crate) struct Registry {
     indices: BTreeMap<String, usize>,
 }
 
-impl Registry {
-    pub fn register(
-        declarations: Vec<Declaration>,
-        standalone: bool,
-    ) -> Result<(Self, Jobs), String> {
-        let mut registry = Self::default();
-        let mut jobs = Vec::new();
-        if standalone {
-            if !declarations.is_empty() {
-                return Err("Standalone scripts cannot register strategies".into());
+pub(crate) struct Project {
+    pub registry: Registry,
+    pub jobs: Jobs,
+    pub bindings: Vec<Binding>,
+    pub timeout_ms: u64,
+    pub standalone: bool,
+}
+
+impl Project {
+    pub fn load(entry: &Path, script: Option<&Path>) -> Result<Self, String> {
+        let base = entry.parent().ok_or("Expected a project file")?;
+        let collection = if let Some(path) = script {
+            let action = StepAction::Script {
+                module: path.to_str().ok_or("Invalid script path")?.to_owned(),
+                export: None,
+            };
+            Collection {
+                strategies: vec![Declaration {
+                    id: "standalone".into(),
+                    steps: vec![Step {
+                        id: "main".into(),
+                        action,
+                    }],
+                    ..Default::default()
+                }],
+                timeout_ms: None,
             }
-            registry.entries.push(Strategy {
-                id: "standalone".into(),
-                observations: BTreeMap::new(),
-                timer_ms: None,
-                tip_refresh_ms: None,
-                callbacks: BTreeSet::from([Hook::Execute]),
-                text: String::new(),
-            });
-            registry.indices.insert("standalone".into(), 0);
-        } else if declarations.is_empty() {
-            return Err("The project must define at least one strategy".into());
+        } else {
+            let source = fs::read_to_string(entry)
+                .map_err(|e| format!("Cannot read {}: {e}", entry.display()))?;
+            let source = source.trim_start_matches('\u{feff}');
+            let value: serde_json::Value =
+                serde_json::from_str(source).map_err(|e| format!("{}: {e}", entry.display()))?;
+            if value.get("strategies").is_some() {
+                serde_json::from_str(source).map_err(|e| format!("{}: {e}", entry.display()))?
+            } else {
+                let declaration = serde_json::from_str(source)
+                    .map_err(|e| format!("{}: {e}", entry.display()))?;
+                Collection {
+                    strategies: vec![declaration],
+                    timeout_ms: None,
+                }
+            }
+        };
+        let timeout_ms = collection.timeout_ms.unwrap_or(30_000);
+        if timeout_ms == 0 || collection.strategies.is_empty() {
+            return Err("Expected at least one strategy and a positive timeoutMs".into());
         }
-        for (index, declaration) in declarations.into_iter().enumerate() {
-            let id = &declaration.id;
+        let mut registry = Registry::default();
+        let mut jobs = Vec::new();
+        let mut bindings = Vec::new();
+        let mut keys = BTreeMap::new();
+        for (index, declaration) in collection.strategies.into_iter().enumerate() {
+            let id = declaration.id.clone();
             if id.trim().is_empty() || registry.indices.insert(id.clone(), index).is_some() {
                 return Err(format!(
-                    "strategies[{index}] requires a unique, non-empty id: {id}"
+                    "strategies[{index}] requires a unique non-empty id: {id}"
                 ));
             }
-            let (strategy, job) = declaration
-                .compile()
-                .map_err(|error| format!("strategies[{index}]: {error}"))?;
+            let (mut strategy, job) = declaration
+                .compile(base, &mut bindings)
+                .map_err(|error| format!("Strategy '{id}': {error}"))?;
+            if let Some(reaction) = &job.tip().reaction {
+                let key = reaction.hotkey.id();
+                if let Some(global) = keys.insert(key, reaction.global)
+                    && (global || reaction.global)
+                {
+                    return Err(format!("Conflicting global hotkey {}", reaction.hotkey));
+                }
+            }
+            if script.is_some() {
+                strategy.text.clear();
+            } else {
+                jobs.push(job);
+            }
             registry.entries.push(strategy);
-            jobs.push(job);
         }
-        Ok((registry, Jobs { jobs }))
+        Ok(Self {
+            registry,
+            jobs: Jobs { jobs },
+            bindings,
+            timeout_ms,
+            standalone: script.is_some(),
+        })
     }
+}
 
+impl Registry {
     pub fn executable(&self, id: &str) -> Option<usize> {
         self.indices
             .get(id)
             .copied()
-            .filter(|&i| self.entries[i].has(Hook::Execute))
+            .filter(|&i| !self.entries[i].steps.is_empty())
+    }
+}
+
+fn validate_condition(base: &Path, condition: &UiCondition) -> Result<(), String> {
+    if let UiCondition::Image(image) = condition {
+        perception::validate_condition(image)?;
+        if !base.join(&image.template).is_file() {
+            return Err(format!("Missing image template {}", image.template));
+        }
+    }
+    Ok(())
+}
+
+impl Step {
+    fn compile(
+        steps: Vec<Self>,
+        base: &Path,
+        bind: &mut impl FnMut(Script) -> Result<usize, String>,
+    ) -> Result<Vec<(String, Operation)>, String> {
+        let mut plan = Vec::with_capacity(steps.len());
+        let mut ids = BTreeSet::new();
+        for Step { id, action } in steps {
+            if id.trim().is_empty() || !ids.insert(id.clone()) {
+                return Err(format!("Expected a unique non-empty step id: '{id}'"));
+            }
+            let operation = match action {
+                StepAction::Script { module, export } => Operation::Script(
+                    bind(Script { module, export }).map_err(|e| format!("Step '{id}': {e}"))?,
+                ),
+                StepAction::Click {
+                    repeat: Some(ref repeat),
+                    ..
+                } if repeat.count == 0 => {
+                    return Err(format!("Step '{id}': repeat.count must be positive"));
+                }
+                StepAction::Log { ref message } if message.encode_utf16().count() > 2000 => {
+                    return Err(format!(
+                        "Step '{id}': log message exceeds 2000 UTF-16 code units"
+                    ));
+                }
+                native => {
+                    if let StepAction::Wait { condition } = &native {
+                        validate_condition(base, condition)
+                            .map_err(|e| format!("Step '{id}': {e}"))?;
+                    }
+                    Operation::Native(native)
+                }
+            };
+            plan.push((id, operation));
+        }
+        Ok(plan)
     }
 }
 
 impl Declaration {
-    fn compile(self) -> Result<(Strategy, Job), String> {
-        let dynamic = self.callbacks.contains(&Hook::TipText);
-        if dynamic == self.tip_text.is_some()
-            || self.tip_text.as_ref().is_some_and(|s| s.trim().is_empty())
-        {
-            return Err("tipText must be a non-empty string or a function".into());
-        }
+    fn validate(&self, base: &Path) -> Result<(), String> {
         if self
+            .tip
             .color
             .as_deref()
             .is_some_and(|color| !is_valid_tip_color(color))
         {
-            return Err("color must use #RRGGBB".into());
+            return Err("tip.color must use #RRGGBB".into());
         }
         for (name, period) in [
             ("timerMs", self.timer_ms),
-            ("tipRefreshMs", self.tip_refresh_ms),
+            ("tip.refreshMs", self.tip.refresh_ms),
         ] {
             if period.is_some_and(|ms| !(10..=9_007_199_254_740_991).contains(&ms)) {
                 return Err(format!("{name} must be a safe integer of at least 10 ms"));
             }
         }
-        if self.tip_refresh_ms.is_some() && !dynamic {
-            return Err("tipRefreshMs requires a tipText function".into());
-        }
-        if self.timer_ms.is_some() != self.callbacks.contains(&Hook::OnTimer) {
+        if self.timer_ms.is_some() != self.on_timer.is_some() {
             return Err("timerMs and onTimer must be declared together".into());
         }
-        if !self.observations.is_empty() && !self.callbacks.contains(&Hook::OnObservation) {
+        if !self.observations.is_empty() && self.on_observation.is_none() {
             return Err("observations require onObservation".into());
         }
-        if self
-            .observations
-            .keys()
-            .any(|name| name.trim().is_empty() || name == "trigger")
+        for (name, observation) in &self.observations {
+            if name.trim().is_empty() || name == "trigger" {
+                return Err("Observation names cannot be empty or 'trigger'".into());
+            }
+            match observation {
+                ObservationCondition::Ui(condition) => validate_condition(base, condition)?,
+                ObservationCondition::Text(TextObservation::Text {
+                    region,
+                    target,
+                    poll_interval_ms,
+                }) => {
+                    perception::validate_target(target)?;
+                    if region.width == 0 || region.height == 0 || *poll_interval_ms == Some(0) {
+                        return Err(format!("Invalid text observation '{name}'"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn compile(self, base: &Path, bindings: &mut Vec<Binding>) -> Result<(Strategy, Job), String> {
+        self.validate(base)?;
+        let mut bind = |script: Script| {
+            let export = script.export.unwrap_or_else(|| "default".into());
+            let module = script.module;
+            let path = base.join(&module);
+            if !matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("ts" | "mts")
+            ) || !path.is_file()
+                || export.trim().is_empty()
+            {
+                return Err(format!("Invalid script reference {module}#{export}"));
+            }
+            let index = bindings.len();
+            bindings.push(Binding {
+                strategy_id: self.id.clone(),
+                module,
+                export,
+            });
+            Ok(index)
+        };
+        let mut callbacks = BTreeMap::new();
+        let mut text = self.name.unwrap_or_else(|| self.id.clone());
+        match self.tip.text {
+            Some(TipText::Static(value)) => text = value,
+            Some(TipText::Dynamic(script)) => {
+                callbacks.insert(Hook::TipText, bind(script)?);
+            }
+            None => {}
+        }
+        if text.trim().is_empty() {
+            return Err("Expected a non-empty tip or name".into());
+        }
+        if self.tip.refresh_ms.is_some()
+            && self.tip.visible.is_none()
+            && !callbacks.contains_key(&Hook::TipText)
         {
-            return Err("observation names cannot be empty or 'trigger'".into());
+            return Err("tip.refreshMs requires dynamic text or visibility".into());
         }
-        if self.hotkey.is_some() != self.callbacks.contains(&Hook::Execute) {
-            return Err("reaction requires hotkey and execute".into());
+        for (hook, script) in [
+            (Hook::OnStart, self.on_start),
+            (Hook::OnObservation, self.on_observation),
+            (Hook::OnTimer, self.on_timer),
+            (Hook::OnSelected, self.on_selected),
+            (Hook::OnCompleted, self.on_completed),
+            (Hook::OnFailed, self.on_failed),
+            (Hook::OnStop, self.on_stop),
+            (Hook::Visible, self.tip.visible),
+        ] {
+            if let Some(script) = script {
+                callbacks.insert(hook, bind(script)?);
+            }
         }
-        if self.hotkey.is_none()
-            && [Hook::OnSelected, Hook::OnCompleted, Hook::OnFailed]
-                .iter()
-                .any(|hook| self.callbacks.contains(hook))
+        let steps = Step::compile(self.steps, base, &mut bind)?;
+        let (key, global) = match &self.trigger {
+            Some(Trigger::Schedule(Schedule::Hotkey { key })) => {
+                if self.hotkey.is_some() {
+                    return Err("Specify either trigger.key or hotkey".into());
+                }
+                (Some(key), true)
+            }
+            _ => (self.hotkey.as_ref(), false),
+        };
+        if steps.is_empty()
+            && (key.is_some()
+                || [Hook::OnSelected, Hook::OnCompleted, Hook::OnFailed]
+                    .iter()
+                    .any(|hook| callbacks.contains_key(hook)))
         {
-            return Err("reaction callbacks require a reaction".into());
+            return Err("Hotkeys and reaction callbacks require steps".into());
         }
-        let reaction = match self.hotkey {
+        let reaction = match key {
             Some(key) => Some(TipReaction {
-                hotkey: parse_hotkey(&key).map_err(|e| format!("reaction.hotkey: {e}"))?,
+                hotkey: parse_hotkey(key).map_err(|e| format!("hotkey: {e}"))?,
                 id: self.id.clone(),
+                global,
             }),
             None => None,
         };
-        let text = self.tip_text.unwrap_or_default();
         let tip = Tip {
             text: text.clone(),
-            color: self.color,
-            icon: self.icon,
+            color: self.tip.color,
+            icon: self.tip.icon,
             reaction,
         };
         let job = match self.trigger {
-            Trigger::Interval {
-                kind: IntervalKind::Interval,
-                seconds,
-                show_time,
-            } => {
-                if seconds == 0 || show_time == 0 {
+            Some(Trigger::Schedule(Schedule::Interval { seconds, show_time })) => {
+                if seconds == 0 || show_time == Some(0) {
                     return Err("interval and showTime must be positive".into());
                 }
                 Job::Interval {
                     tip,
                     interval: seconds,
-                    show_time: Some(show_time),
+                    show_time: Some(show_time.unwrap_or(seconds)),
                 }
             }
-            Trigger::Condition(condition) => Job::Initiative { tip, condition },
+            Some(Trigger::Condition(condition)) => {
+                validate_condition(base, &condition)?;
+                Job::Initiative { tip, condition }
+            }
+            None | Some(Trigger::Schedule(Schedule::Hotkey { .. })) => Job::Interval {
+                tip,
+                interval: 0,
+                show_time: None,
+            },
         };
-        let strategy = Strategy {
-            id: self.id,
-            observations: self.observations,
-            timer_ms: self.timer_ms,
-            tip_refresh_ms: self.tip_refresh_ms,
-            callbacks: self.callbacks,
-            text,
-        };
-        Ok((strategy, job))
+        Ok((
+            Strategy {
+                id: self.id,
+                observations: self.observations,
+                timer_ms: self.timer_ms,
+                tip_refresh_ms: self.tip.refresh_ms,
+                callbacks,
+                steps,
+                text,
+            },
+            job,
+        ))
     }
 }

@@ -27,7 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const PROTOCOL_VERSION: u32 = 8;
+const PROTOCOL_VERSION: u32 = 9;
 const MAX_LINE_BYTES: usize = 16 * 1024;
 const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -82,13 +82,16 @@ fn update_runner(
     let current = active_job.current_index();
     let unchanged = *previous == current;
     *previous = current;
-    let reaction = current
-        .and_then(|index| jobs.0.jobs.get(index))
-        .and_then(|job| job.tip().reaction.as_ref());
-    if unchanged
-        && let Some(reaction) = reaction
-        && hotkeys.just_pressed(reaction.hotkey)
-    {
+    let reactions = jobs.0.jobs.iter().enumerate().filter_map(|(index, job)| {
+        job.tip()
+            .reaction
+            .as_ref()
+            .filter(|reaction| reaction.global || (unchanged && current == Some(index)))
+    });
+    for reaction in reactions {
+        if !hotkeys.just_pressed(reaction.hotkey) {
+            continue;
+        }
         let hotkey = reaction.hotkey;
         match runner.start(&reaction.id) {
             Ok(run_id) => println!(
@@ -123,7 +126,7 @@ struct SdkExecution<'a> {
 impl SdkExecution<'_> {
     fn check(&self) -> Result<(), String> {
         if self.cancelled.load(Ordering::Acquire) {
-            return Err("Script has been cancelled; resident Bun has been reclaimed".into());
+            return Err("Execution cancelled".into());
         }
         if self.started_at.elapsed() >= self.timeout {
             return Err(format!(
@@ -291,10 +294,10 @@ fn click_screen(execution: &SdkExecution<'_>, point: &ScreenPoint) -> Result<(),
     }
 }
 
-fn log_in_reaction(run_id: &str, line: u32, message: &str) -> Result<(), String> {
+fn log_in_reaction(run_id: &str, source: &str, message: &str) -> Result<(), String> {
     writeln!(
         std::io::stdout().lock(),
-        "[Reaction {run_id}] [Line {line}] {message}"
+        "[Reaction {run_id}] [{source}] {message}"
     )
     .map_err(|error| format!("Failed to write to host log: {error}"))
 }

@@ -13,6 +13,6 @@ Nyra 是面向玩家的个性化桌面助手。玩家把自己的经验写成策
 
 ## 当前原型
 
-Windows 原型已有周期提醒、图像条件、浮窗和快捷键触发的 TypeScript 鼠标宏。上述游戏策略与 Agent 能力仍在规划中。
+Windows 原型从 [strategy.json](strategy.json) 加载提示、观测与有序步骤。Rust 执行标准动作，复杂判断可引用 TypeScript 函数。上述游戏策略与 Agent 能力仍在规划中。
 
-[运行与脚本参考](docs/runtime.md) · [历史路线图](ROADMAP.md) · [早期识别与应对方案](docs/detection-reaction-minimal-loop.md)
+[运行与配置参考](docs/runtime.md) · [历史路线图](ROADMAP.md) · [早期识别与应对方案](docs/detection-reaction-minimal-loop.md)

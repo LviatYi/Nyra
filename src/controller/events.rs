@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(untagged)]
 pub(crate) enum ObservationCondition {
     Ui(UiCondition),
@@ -65,6 +65,7 @@ pub(crate) enum Signal {
 
 #[derive(Default)]
 pub(crate) struct Updates {
+    pub(crate) hidden: BTreeSet<usize>,
     pub(crate) eligible: BTreeSet<usize>,
     pub(crate) tip_text: HashMap<usize, String>,
     pending: VecDeque<(usize, Signal)>,

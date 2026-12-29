@@ -33,13 +33,20 @@ struct Runtime<'a> {
 impl Host<'_> {
     pub(super) fn run(
         self,
-        standalone: bool,
+        project: Project,
         interactive: bool,
         startup: &mpsc::SyncSender<Result<Jobs, String>>,
     ) -> Result<(), String> {
+        let Project {
+            registry,
+            jobs,
+            standalone,
+            timeout_ms,
+            ..
+        } = project;
         let mut runtime = Runtime {
             host: self,
-            registry: Registry::default(),
+            registry,
             storage: storage::Storage::default(),
             source: EventSource::default(),
             actions: None,
@@ -53,7 +60,7 @@ impl Host<'_> {
             interactive,
             ready: false,
         };
-        let result = runtime.serve(standalone, startup);
+        let result = runtime.serve(jobs, standalone, timeout_ms, startup);
         if runtime.active.is_some() {
             runtime.host.status.lock().unwrap().state = RunState::CleaningUp;
         }
@@ -72,42 +79,37 @@ impl Runtime<'_> {
 
     fn serve(
         &mut self,
+        mut jobs: Jobs,
         standalone: bool,
+        timeout_ms: u64,
         startup: &mpsc::SyncSender<Result<Jobs, String>>,
     ) -> Result<(), String> {
-        let (strategies, timeout_ms) = loop {
-            match self.poll()? {
-                Some(RunnerMessage::Registered {
-                    version: PROTOCOL_VERSION,
-                    strategies,
-                    timeout_ms,
-                }) => {
-                    break (strategies, timeout_ms.unwrap_or(30_000));
+        if self.host.input.is_some() {
+            loop {
+                match self.poll()? {
+                    Some(RunnerMessage::Ready {
+                        version: PROTOCOL_VERSION,
+                    }) => break,
+                    Some(RunnerMessage::StartupFailed {
+                        version: PROTOCOL_VERSION,
+                        error,
+                    }) => {
+                        return Err(format!("Cannot load strategy scripts: {error}"));
+                    }
+                    None if self.stopping.is_none() => {}
+                    _ => return Err("Expected Bun readiness receipt".into()),
                 }
-                Some(RunnerMessage::StartupFailed {
-                    version: PROTOCOL_VERSION,
-                    error,
-                }) => {
-                    return Err(format!("Cannot load strategy project: {error}"));
-                }
-                None if self.stopping.is_none() => {}
-                _ => return Err("Expected Bun strategy registration".into()),
             }
-        };
-        if timeout_ms == 0 {
-            return Err("timeoutMs must be positive".into());
         }
         self.timeout = if self.inspecting() {
             Duration::MAX
         } else {
             Duration::from_millis(timeout_ms)
         };
-        let (registry, mut jobs) = Registry::register(strategies, standalone)?;
-        self.registry = registry;
         for (index, strategy) in self.registry.entries.iter().enumerate() {
             if self.host.debug.trace {
                 eprintln!(
-                    "[Strategy {index}] {} callbacks={:?} observations={:?} timerMs={:?} tipRefreshMs={:?}",
+                    "[Strategy {index}] {} callbacks={:?} observations={:?} timerMs={:?} tip.refreshMs={:?}",
                     strategy.id,
                     strategy.callbacks,
                     strategy.observations.keys(),
@@ -115,7 +117,13 @@ impl Runtime<'_> {
                     strategy.tip_refresh_ms
                 );
             }
-            if !standalone {
+            if !standalone
+                && (!strategy.callbacks.is_empty()
+                    || strategy
+                        .steps
+                        .iter()
+                        .any(|(_, op)| matches!(op, Operation::Script(_))))
+            {
                 self.storage.open(self.host.cwd, &strategy.id)?;
             }
         }
@@ -175,6 +183,9 @@ impl Runtime<'_> {
             if let Err(error) = self.invoke(index, Hook::OnStop, Value::Null)? {
                 eprintln!("[Strategy {index}] {error}");
             }
+        }
+        if self.host.input.is_none() {
+            return Ok(());
         }
         send_json(
             self.host.input,
@@ -267,32 +278,44 @@ impl Runtime<'_> {
     }
 
     fn render(&mut self, index: usize) -> CallbackResult<()> {
-        if !self.registry.entries[index].has(Hook::TipText) {
+        let strategy = &self.registry.entries[index];
+        let dynamic = strategy.has(Hook::TipText);
+        let conditional = strategy.has(Hook::Visible);
+        if !dynamic && !conditional {
             return Ok(Ok(()));
         }
-        let result = self.invoke(index, Hook::TipText, Value::Null)?;
-        let strategy = &mut self.registry.entries[index];
-        match result {
-            Ok(Value::String(text)) if !text.trim().is_empty() => {
-                if strategy.text != text {
-                    strategy.text = text.clone();
-                    if self.ready && self.interactive {
-                        self.host
-                            .updates
-                            .lock()
-                            .unwrap()
-                            .tip_text
-                            .insert(index, text);
-                    }
+        if conditional {
+            match self.invoke(index, Hook::Visible, Value::Null)? {
+                Ok(Value::Bool(false)) => {
+                    self.host.updates.lock().unwrap().hidden.insert(index);
+                    return Ok(Ok(()));
                 }
-                Ok(Ok(()))
+                Ok(Value::Bool(true)) => {}
+                Ok(_) => return Ok(Err("tip.visible must return a boolean".into())),
+                Err(error) => return Ok(Err(error)),
             }
-            Ok(_) => Ok(Err(format!(
-                "{}.tipText must return non-empty text",
-                strategy.id
-            ))),
-            Err(error) => Ok(Err(error)),
         }
+        let text = if dynamic {
+            match self.invoke(index, Hook::TipText, Value::Null)? {
+                Ok(Value::String(text)) if !text.trim().is_empty() => Some(text),
+                Ok(_) => return Ok(Err("tip.text must return non-empty text".into())),
+                Err(error) => return Ok(Err(error)),
+            }
+        } else {
+            None
+        };
+        let mut updates = self.host.updates.lock().unwrap();
+        updates.hidden.remove(&index);
+        let strategy = &mut self.registry.entries[index];
+        if let Some(text) = text
+            && strategy.text != text
+        {
+            strategy.text = text.clone();
+            if self.ready && self.interactive {
+                updates.tip_text.insert(index, text);
+            }
+        }
+        Ok(Ok(()))
     }
 
     fn run_reaction(&mut self, id: &str, run_id: &str) -> Result<RunState, String> {
@@ -320,10 +343,7 @@ impl Runtime<'_> {
         let mut state = match selection {
             Ok(Value::Bool(false)) => RunState::Skipped,
             Err(error) => RunState::ScriptFailed(error),
-            Ok(_) => match self.invoke(index, Hook::Execute, Value::Null)? {
-                Ok(_) => RunState::Completed,
-                Err(error) => RunState::ScriptFailed(error),
-            },
+            Ok(_) => self.run_steps(index, run_id)?,
         };
         match &state {
             RunState::Completed => {
@@ -349,7 +369,10 @@ impl Runtime<'_> {
         if let RunState::ScriptFailed(error) = &state {
             eprintln!("[Reaction {run_id}] {error}");
         }
-        if !self.interactive && !self.registry.entries[index].text.is_empty() {
+        if !self.interactive
+            && !self.host.updates.lock().unwrap().hidden.contains(&index)
+            && !self.registry.entries[index].text.is_empty()
+        {
             self.host.status.lock().unwrap().tip_text =
                 Some((id.to_owned(), self.registry.entries[index].text.clone()));
         }
@@ -357,17 +380,61 @@ impl Runtime<'_> {
         Ok(state)
     }
 
-    fn invoke(&mut self, index: usize, hook: Hook, payload: Value) -> CallbackResult<Value> {
-        let strategy = &self.registry.entries[index];
-        if !strategy.has(hook) {
-            return Ok(Ok(Value::Null));
+    fn run_steps(&mut self, index: usize, run_id: &str) -> Result<RunState, String> {
+        for position in 0..self.registry.entries[index].steps.len() {
+            let (id, operation) = self.registry.entries[index].steps[position].clone();
+            if self.host.debug.trace {
+                eprintln!("[Reaction {run_id}] Step {} '{id}'", position + 1);
+            }
+            let result = match operation {
+                Operation::Script(binding) => {
+                    let payload = json!({"stepId": id});
+                    self.call(index, Hook::Execute, binding, payload)?
+                }
+                Operation::Native(action) => {
+                    let operation = NativeOperation::Step {
+                        id: id.clone(),
+                        action,
+                    };
+                    self.native(run_id, operation)?.map(|_| Value::Null)
+                }
+            };
+            match result {
+                Ok(Value::Bool(false)) => return Ok(RunState::Skipped),
+                Ok(Value::Null | Value::Bool(true)) => {}
+                Ok(_) => {
+                    return Ok(RunState::ScriptFailed(format!(
+                        "Step '{id}' must return void or boolean"
+                    )));
+                }
+                Err(error) => return Ok(RunState::ScriptFailed(format!("Step '{id}': {error}"))),
+            }
         }
+        Ok(RunState::Completed)
+    }
+
+    fn invoke(&mut self, index: usize, hook: Hook, payload: Value) -> CallbackResult<Value> {
+        let Some(&binding) = self.registry.entries[index].callbacks.get(&hook) else {
+            return Ok(Ok(Value::Null));
+        };
+        self.call(index, hook, binding, payload)
+    }
+
+    fn call(
+        &mut self,
+        index: usize,
+        hook: Hook,
+        binding: usize,
+        payload: Value,
+    ) -> CallbackResult<Value> {
+        let strategy = &self.registry.entries[index];
         self.sequence += 1;
         let invocation_id = self.sequence;
         let started = Instant::now();
         let command = json!({
             "version": PROTOCOL_VERSION, "event": "invoke", "invocationId": invocation_id,
-            "index": index, "callback": hook, "payload": payload,
+            "binding": binding, "callback": hook, "payload": payload,
+            "nextRequestId": self.active.as_ref().map(|run| run.next_request_id),
             "runId": self.active.as_ref().map(|run| &run.run_id),
         });
         if self.host.debug.trace {
@@ -452,23 +519,39 @@ impl Runtime<'_> {
             return Err("SDK call run ID or request ID does not match".into());
         }
         run.next_request_id += 1;
+        let result = self.native(&run_id, NativeOperation::Sdk(instruction))?;
+        respond(self.host.input, &run_id, request_id, result)
+    }
+
+    fn native(&mut self, run_id: &str, operation: NativeOperation) -> CallbackResult<()> {
+        let run = self
+            .active
+            .as_ref()
+            .ok_or("Native action without a reaction")?;
         let Some(actions) = &self.actions else {
-            let result = validate_sdk_instruction(&instruction);
-            eprintln!(
-                "[Preview {run_id}:{}] {} {}",
-                instruction.line, instruction.method, instruction.args
-            );
-            return respond(self.host.input, &run_id, request_id, result);
+            return Ok(match operation {
+                NativeOperation::Sdk(instruction) => {
+                    eprintln!(
+                        "[Preview {run_id}:{}] {} {}",
+                        instruction.line, instruction.method, instruction.args
+                    );
+                    validate_sdk_instruction(&instruction)
+                }
+                NativeOperation::Step { id, action } => {
+                    eprintln!("[Preview {run_id}:{id}] {}", json!(action));
+                    Ok(())
+                }
+            });
         };
         actions.send(NativeCall {
-            run_id: run_id.clone(),
-            instruction,
+            run_id: run_id.to_owned(),
+            operation,
             timeout: self.timeout,
             started_at: run.started_at,
         })?;
         loop {
             match self.actions.as_ref().unwrap().results.try_recv() {
-                Ok(result) => return respond(self.host.input, &run_id, request_id, result),
+                Ok(result) => return Ok(result),
                 Err(mpsc::TryRecvError::Disconnected) => return Err("SDK worker exited".into()),
                 Err(mpsc::TryRecvError::Empty) => {}
             }

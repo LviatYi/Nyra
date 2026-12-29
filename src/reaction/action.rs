@@ -10,7 +10,7 @@ use super::{
 pub(super) fn execute_action(
     execution: &SdkExecution<'_>,
     run_id: &str,
-    line: u32,
+    source: &str,
     step: ActionStep,
 ) -> Result<(), String> {
     if step
@@ -52,7 +52,7 @@ pub(super) fn execute_action(
             if input.message.encode_utf16().count() > 2000 {
                 return Err("log(message) length cannot exceed 2000 UTF-16 code units".into());
             }
-            log_in_reaction(run_id, line, &input.message)?;
+            log_in_reaction(run_id, source, &input.message)?;
             None
         }
     };
@@ -64,7 +64,7 @@ pub(super) fn execute_action(
     if let Some(description) = description {
         log_in_reaction(
             run_id,
-            line,
+            source,
             step.message.as_deref().unwrap_or(&description),
         )
     } else {
@@ -72,7 +72,10 @@ pub(super) fn execute_action(
     }
 }
 
-fn wait_condition(execution: &SdkExecution<'_>, condition: UiCondition) -> Result<(), String> {
+pub(super) fn wait_condition(
+    execution: &SdkExecution<'_>,
+    condition: UiCondition,
+) -> Result<(), String> {
     match condition {
         UiCondition::Delay(condition) => {
             execution.delay(Duration::from_millis(condition.duration_ms))
