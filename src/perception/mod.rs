@@ -3,7 +3,7 @@ mod text;
 pub(crate) use text::TextReader;
 #[cfg(target_os = "windows")]
 mod scaled;
-mod selector;
+pub(crate) mod selector;
 pub(crate) mod types;
 pub(crate) use impression::{ImpressionPlugin, ImpressionStore};
 
@@ -544,26 +544,7 @@ pub fn record_condition(
             template_directory.display()
         )
     })?;
-    let mut encoded_template = Vec::new();
-    {
-        use xcap::image::{
-            ExtendedColorType, ImageEncoder,
-            codecs::png::{CompressionType, FilterType, PngEncoder},
-        };
-
-        PngEncoder::new_with_quality(
-            &mut encoded_template,
-            CompressionType::Fast,
-            FilterType::Sub,
-        )
-        .write_image(
-            &template,
-            region.width,
-            region.height,
-            ExtendedColorType::Rgba8,
-        )
-        .map_err(|error| format!("Unable to encode template as PNG: {error}"))?;
-    }
+    let encoded_template = encode_template(&template, region)?;
     fs::write(template_path, encoded_template).map_err(|error| {
         format!(
             "Unable to save template {}: {error}",
@@ -893,7 +874,7 @@ fn window_process_name(window: &xcap::Window) -> Result<String, String> {
         .ok_or_else(|| format!("Process {pid} has no executable filename"))
 }
 
-fn crop_rgba(
+pub(crate) fn crop_rgba(
     source: &[u8],
     source_width: u32,
     source_height: u32,
@@ -926,7 +907,32 @@ fn crop_rgba(
 }
 
 #[cfg(target_os = "windows")]
-fn primary_monitor() -> Result<xcap::Monitor, String> {
+pub(crate) fn encode_template(template: &[u8], region: Region) -> Result<Vec<u8>, String> {
+    let mut encoded_template = Vec::new();
+    {
+        use xcap::image::{
+            ExtendedColorType, ImageEncoder,
+            codecs::png::{CompressionType, FilterType, PngEncoder},
+        };
+
+        PngEncoder::new_with_quality(
+            &mut encoded_template,
+            CompressionType::Fast,
+            FilterType::Sub,
+        )
+        .write_image(
+            template,
+            region.width,
+            region.height,
+            ExtendedColorType::Rgba8,
+        )
+        .map_err(|error| format!("Unable to encode template as PNG: {error}"))?;
+    }
+    Ok(encoded_template)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn primary_monitor() -> Result<xcap::Monitor, String> {
     xcap::Monitor::all()
         .map_err(|error| format!("Unable to enumerate monitors: {error}"))?
         .into_iter()

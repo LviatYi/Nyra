@@ -1,13 +1,18 @@
+mod document;
+mod model;
+
+pub(crate) use document::Document;
+pub(crate) use model::*;
+
 use crate::{
     controller::events::ObservationCondition,
     job::{Job, Jobs, Tip, TipReaction, is_valid_tip_color, parse_hotkey},
     perception::{self, types::TextObservation},
-    reaction::sdk_types::{ClickRepeatOption, ScreenPoint, UiCondition},
+    reaction::sdk_types::UiCondition,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     path::Path,
 };
 
@@ -24,123 +29,6 @@ pub(crate) enum Hook {
     TipText,
     Visible,
     OnStop,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Script {
-    module: String,
-    export: Option<String>,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(untagged)]
-enum TipText {
-    Static(String),
-    Dynamic(Script),
-}
-
-#[derive(Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Presentation {
-    text: Option<TipText>,
-    visible: Option<Script>,
-    refresh_ms: Option<u64>,
-    color: Option<String>,
-    icon: Option<String>,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(untagged)]
-enum Trigger {
-    Schedule(Schedule),
-    Condition(UiCondition),
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(
-    tag = "kind",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-enum Schedule {
-    Interval {
-        seconds: u64,
-        show_time: Option<u64>,
-    },
-    Hotkey {
-        key: String,
-    },
-}
-
-#[derive(Deserialize, Serialize)]
-struct Step {
-    id: String,
-    #[serde(flatten)]
-    action: StepAction,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(
-    tag = "kind",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-pub(crate) enum StepAction {
-    Click {
-        position: ScreenPoint,
-        repeat: Option<ClickRepeatOption>,
-    },
-    Drag {
-        from: ScreenPoint,
-        to: ScreenPoint,
-        duration_ms: u64,
-    },
-    Delay {
-        duration_ms: u64,
-    },
-    Wait {
-        condition: UiCondition,
-    },
-    Log {
-        message: String,
-    },
-    Script {
-        module: String,
-        export: Option<String>,
-    },
-}
-
-#[derive(Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Declaration {
-    id: String,
-    name: Option<String>,
-    trigger: Option<Trigger>,
-    hotkey: Option<String>,
-    #[serde(default)]
-    tip: Presentation,
-    #[serde(default)]
-    steps: Vec<Step>,
-    #[serde(default)]
-    observations: BTreeMap<String, ObservationCondition>,
-    timer_ms: Option<u64>,
-    on_start: Option<Script>,
-    on_observation: Option<Script>,
-    on_timer: Option<Script>,
-    on_selected: Option<Script>,
-    on_completed: Option<Script>,
-    on_failed: Option<Script>,
-    on_stop: Option<Script>,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Collection {
-    strategies: Vec<Declaration>,
-    timeout_ms: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -207,22 +95,18 @@ impl Project {
                 timeout_ms: None,
             }
         } else {
-            let source = fs::read_to_string(entry)
-                .map_err(|e| format!("Cannot read {}: {e}", entry.display()))?;
-            let source = source.trim_start_matches('\u{feff}');
-            let value: serde_json::Value =
-                serde_json::from_str(source).map_err(|e| format!("{}: {e}", entry.display()))?;
-            if value.get("strategies").is_some() {
-                serde_json::from_str(source).map_err(|e| format!("{}: {e}", entry.display()))?
-            } else {
-                let declaration = serde_json::from_str(source)
-                    .map_err(|e| format!("{}: {e}", entry.display()))?;
-                Collection {
-                    strategies: vec![declaration],
-                    timeout_ms: None,
-                }
-            }
+            Document::open(entry)?.collection
         };
+        Self::compile(collection, script.is_some(), &|path| {
+            base.join(path).is_file()
+        })
+    }
+
+    pub(crate) fn compile(
+        collection: Collection,
+        standalone: bool,
+        exists: &dyn Fn(&str) -> bool,
+    ) -> Result<Self, String> {
         let timeout_ms = collection.timeout_ms.unwrap_or(30_000);
         if timeout_ms == 0 || collection.strategies.is_empty() {
             return Err("Expected at least one strategy and a positive timeoutMs".into());
@@ -239,7 +123,7 @@ impl Project {
                 ));
             }
             let (mut strategy, job) = declaration
-                .compile(base, &mut bindings)
+                .compile(exists, &mut bindings)
                 .map_err(|error| format!("Strategy '{id}': {error}"))?;
             if let Some(reaction) = &job.tip().reaction {
                 let key = reaction.hotkey.id();
@@ -249,7 +133,7 @@ impl Project {
                     return Err(format!("Conflicting global hotkey {}", reaction.hotkey));
                 }
             }
-            if script.is_some() {
+            if standalone {
                 strategy.text.clear();
             } else {
                 jobs.push(job);
@@ -261,7 +145,7 @@ impl Project {
             jobs: Jobs { jobs },
             bindings,
             timeout_ms,
-            standalone: script.is_some(),
+            standalone,
         })
     }
 }
@@ -275,10 +159,13 @@ impl Registry {
     }
 }
 
-fn validate_condition(base: &Path, condition: &UiCondition) -> Result<(), String> {
+fn validate_condition(
+    exists: &dyn Fn(&str) -> bool,
+    condition: &UiCondition,
+) -> Result<(), String> {
     if let UiCondition::Image(image) = condition {
         perception::validate_condition(image)?;
-        if !base.join(&image.template).is_file() {
+        if !exists(&image.template) {
             return Err(format!("Missing image template {}", image.template));
         }
     }
@@ -288,7 +175,7 @@ fn validate_condition(base: &Path, condition: &UiCondition) -> Result<(), String
 impl Step {
     fn compile(
         steps: Vec<Self>,
-        base: &Path,
+        exists: &dyn Fn(&str) -> bool,
         bind: &mut impl FnMut(Script) -> Result<usize, String>,
     ) -> Result<Vec<(String, Operation)>, String> {
         let mut plan = Vec::with_capacity(steps.len());
@@ -314,7 +201,7 @@ impl Step {
                 }
                 native => {
                     if let StepAction::Wait { condition } = &native {
-                        validate_condition(base, condition)
+                        validate_condition(exists, condition)
                             .map_err(|e| format!("Step '{id}': {e}"))?;
                     }
                     Operation::Native(native)
@@ -327,7 +214,7 @@ impl Step {
 }
 
 impl Declaration {
-    fn validate(&self, base: &Path) -> Result<(), String> {
+    fn validate(&self, exists: &dyn Fn(&str) -> bool) -> Result<(), String> {
         if self
             .tip
             .color
@@ -355,7 +242,7 @@ impl Declaration {
                 return Err("Observation names cannot be empty or 'trigger'".into());
             }
             match observation {
-                ObservationCondition::Ui(condition) => validate_condition(base, condition)?,
+                ObservationCondition::Ui(condition) => validate_condition(exists, condition)?,
                 ObservationCondition::Text(TextObservation::Text {
                     region,
                     target,
@@ -371,16 +258,20 @@ impl Declaration {
         Ok(())
     }
 
-    fn compile(self, base: &Path, bindings: &mut Vec<Binding>) -> Result<(Strategy, Job), String> {
-        self.validate(base)?;
+    fn compile(
+        self,
+        exists: &dyn Fn(&str) -> bool,
+        bindings: &mut Vec<Binding>,
+    ) -> Result<(Strategy, Job), String> {
+        self.validate(exists)?;
         let mut bind = |script: Script| {
             let export = script.export.unwrap_or_else(|| "default".into());
             let module = script.module;
-            let path = base.join(&module);
+            let path = Path::new(&module);
             if !matches!(
                 path.extension().and_then(|ext| ext.to_str()),
                 Some("ts" | "mts")
-            ) || !path.is_file()
+            ) || !exists(&module)
                 || export.trim().is_empty()
             {
                 return Err(format!("Invalid script reference {module}#{export}"));
@@ -425,7 +316,7 @@ impl Declaration {
                 callbacks.insert(hook, bind(script)?);
             }
         }
-        let steps = Step::compile(self.steps, base, &mut bind)?;
+        let steps = Step::compile(self.steps, exists, &mut bind)?;
         let (key, global) = match &self.trigger {
             Some(Trigger::Schedule(Schedule::Hotkey { key })) => {
                 if self.hotkey.is_some() {
@@ -469,7 +360,7 @@ impl Declaration {
                 }
             }
             Some(Trigger::Condition(condition)) => {
-                validate_condition(base, &condition)?;
+                validate_condition(exists, &condition)?;
                 Job::Initiative { tip, condition }
             }
             None | Some(Trigger::Schedule(Schedule::Hotkey { .. })) => Job::Interval {

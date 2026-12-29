@@ -1,4 +1,5 @@
 mod controller;
+mod editor;
 mod job;
 mod json_config_loader;
 mod perception;
@@ -35,7 +36,7 @@ fn main() -> ExitCode {
         .any(|arg| arg == "--help" || arg == "-h")
     {
         println!(
-            "Usage:\n  nyra.exe [strategy.json | directory] [--run-strategy id | --run-script script.ts] [--watch-seconds N] [--trace] [--inspect | --inspect-brk]\n  nyra.exe --perception-record template.png [--window-title title-or-app.exe | --process-name app.exe | --screen]\n  nyra.exe --perception-text [--window-title title-or-app.exe | --screen]\n\nLoads strategy.json from the working directory by default. Only open trusted projects. --trace logs strategy scheduling. --inspect and --inspect-brk simulate native steps and SDK actions, enabling local Bun debugging for TS modules without persisting storage. --watch-seconds prints changes without an overlay, optionally after running a strategy. Script and template paths are relative to the project directory. Window selectors match executable filenames first, then window titles; --process-name is an alias for --window-title. Perception recording selects a region on the primary monitor, saves a PNG and prints condition parameters as JSON; --screen records absolute screen coordinates. --perception-text previews local OCR and prints a JSON observation without saving an image."
+            "Usage:\n  nyra.exe --edit [strategy.json | directory]\n  nyra.exe [strategy.json | directory] [--run-strategy id | --run-script script.ts] [--watch-seconds N] [--trace] [--inspect | --inspect-brk]\n  nyra.exe --perception-record template.png [--window-title title-or-app.exe | --process-name app.exe | --screen]\n  nyra.exe --perception-text [--window-title title-or-app.exe | --screen]\n\nLoads strategy.json from the working directory by default. Only open trusted projects. --trace logs strategy scheduling. --inspect and --inspect-brk simulate native steps and SDK actions, enabling local Bun debugging for TS modules without persisting storage. --watch-seconds prints changes without an overlay, optionally after running a strategy. Script and template paths are relative to the project directory. Window selectors match executable filenames first, then window titles; --process-name is an alias for --window-title. Perception recording selects a region on the primary monitor, saves a PNG and prints condition parameters as JSON; --screen records absolute screen coordinates. --perception-text previews local OCR and prints a JSON observation without saving an image."
         );
         return ExitCode::SUCCESS;
     }
@@ -83,12 +84,23 @@ fn launch() -> Result<(), String> {
 
     let mut args = raw_args.into_iter();
     let mut project_path = None;
+    let mut edit = false;
+    let mut apply = false;
+    let mut selected = 0;
     let mut script = None;
     let mut strategy = None;
     let mut watch = None;
     let mut debug = DebugOptions::default();
     while let Some(arg) = args.next() {
-        if arg == "--trace" {
+        if arg == "--edit" {
+            edit = true;
+        } else if arg == "--apply" {
+            apply = true;
+        } else if let Some(index) = arg.to_str().and_then(|s| s.strip_prefix("--select=")) {
+            selected = index
+                .parse::<usize>()
+                .map_err(|_| "Invalid strategy selection")?;
+        } else if arg == "--trace" {
             debug.trace = true;
         } else if (arg == "--inspect" || arg == "--inspect-brk") && debug.inspector.is_none() {
             debug.inspector = Some(if arg == "--inspect-brk" {
@@ -135,6 +147,15 @@ fn launch() -> Result<(), String> {
             entry.display()
         ));
     }
+    if edit || apply {
+        if edit && apply || script.is_some() || strategy.is_some() || watch.is_some() {
+            return Err("Editor mode requires a strategy file without run or watch options".into());
+        }
+        configure_render_environment();
+        if edit {
+            return editor::run(&entry, selected, debug, None);
+        }
+    }
     let base_dir = entry.parent().ok_or("Expected a project file")?;
     let impressions = perception::ImpressionStore::open(base_dir.join(".nyra-impressions.json"));
     let standalone = script.is_some();
@@ -143,7 +164,11 @@ fn launch() -> Result<(), String> {
     }
     let interactive = !standalone && (strategy.is_none() || watch.is_some());
     let (mut runner, jobs) =
-        ReactionRunner::new(&entry, script, impressions.clone(), interactive, debug)?;
+        match ReactionRunner::new(&entry, script, impressions.clone(), interactive, debug) {
+            Ok(ready) => ready,
+            Err(error) if apply => return editor::run(&entry, 0, debug, Some(error)),
+            Err(error) => return Err(error),
+        };
     if standalone {
         return run_once(&mut runner, "standalone");
     }
@@ -158,7 +183,7 @@ fn launch() -> Result<(), String> {
         return runner.shutdown();
     }
     configure_render_environment();
-    run(jobs, runner, impressions)
+    run(jobs, runner, impressions, editor::Entry(entry, debug))
 }
 
 fn watch_tip_text(
@@ -272,6 +297,7 @@ fn run(
     config: Jobs,
     runner: ReactionRunner,
     impressions: perception::ImpressionStore,
+    entry: editor::Entry,
 ) -> Result<(), String> {
     let menu_actions = sensation::tip_overlay::MenuActions::default();
     let (screen_width, screen_height) = primary_screen_size();
@@ -287,6 +313,12 @@ fn run(
         .insert_resource(JobConfig(config))
         .insert_resource(runner)
         .insert_resource(menu_actions)
+        .insert_resource(entry)
+        .add_message::<editor::Request>()
+        .add_systems(
+            Update,
+            editor::enter.after(sensation::tip_overlay::MenuProcessing),
+        )
         .add_plugins(
             DefaultPlugins
                 .set(assets)

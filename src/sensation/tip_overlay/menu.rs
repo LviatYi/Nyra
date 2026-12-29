@@ -1,6 +1,7 @@
 use super::view::{NoticePlacement, cursor_in_window};
 use crate::{
     controller::ActiveJobState,
+    editor::Request,
     job::JobConfig,
     reaction::GlobalHotkeys,
     settings_default_values::{WINDOW_HEIGHT, WINDOW_WIDTH},
@@ -21,7 +22,7 @@ struct MenuAction {
     shortcut: &'static str,
     label: &'static str,
     hotkey: HotKey,
-    run: fn(),
+    request: Request,
 }
 
 #[derive(Resource)]
@@ -30,11 +31,18 @@ pub(crate) struct MenuActions(Vec<MenuAction>);
 impl Default for MenuActions {
     fn default() -> Self {
         let mut actions = Self(Vec::new());
+        actions.add("N", "新建策略", HotKey::new(None, Code::KeyN), Request::New);
         actions.add(
-            "R",
-            "录制 reaction 方案",
-            HotKey::new(None, Code::KeyR),
-            record_reaction_plan,
+            "E",
+            "编辑当前策略",
+            HotKey::new(None, Code::KeyE),
+            Request::Current,
+        );
+        actions.add(
+            "O",
+            "打开策略文件",
+            HotKey::new(None, Code::KeyO),
+            Request::Open,
         );
         actions
     }
@@ -46,13 +54,13 @@ impl MenuActions {
         shortcut: &'static str,
         label: &'static str,
         hotkey: HotKey,
-        run: fn(),
+        request: Request,
     ) {
         self.0.push(MenuAction {
             shortcut,
             label,
             hotkey,
-            run,
+            request,
         });
     }
 
@@ -176,6 +184,7 @@ pub(super) fn update_menu(
     state: Res<ActiveJobState>,
     jobs: Res<JobConfig>,
     actions: Res<MenuActions>,
+    mut requests: MessageWriter<Request>,
     placement: Res<NoticePlacement>,
     window: Single<&Window, With<PrimaryWindow>>,
     mouse: Res<ButtonInput<MouseButton>>,
@@ -237,7 +246,7 @@ pub(super) fn update_menu(
             if local_y < WINDOW_HEIGHT as f32 + list_height * menu.progress {
                 let row_y = local_y - WINDOW_HEIGHT as f32 + (1.0 - menu.progress) * list_height;
                 if let Some(action) = actions.0.get((row_y / ITEM_HEIGHT) as usize) {
-                    (action.run)();
+                    requests.write(action.request);
                 }
             }
         }
@@ -266,7 +275,7 @@ pub(super) fn update_menu(
     hotkeys.set_active(&bindings)?;
     for action in &actions.0 {
         if menu_open && hotkeys.just_pressed(action.hotkey) {
-            (action.run)();
+            requests.write(action.request);
         }
     }
 
@@ -286,8 +295,4 @@ fn escape_is_down() -> bool {
 #[cfg(not(target_os = "windows"))]
 fn escape_is_down() -> bool {
     false
-}
-
-fn record_reaction_plan() {
-    println!("hello world");
 }

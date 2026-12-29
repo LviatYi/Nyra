@@ -182,34 +182,35 @@ fn select_with_mouse(
             rectangle.display = Display::None;
             continue;
         };
-        let left = start.x.min(end.x).floor().max(0.0) as u32;
-        let top = start.y.min(end.y).floor().max(0.0) as u32;
-        let right = start
-            .x
-            .max(end.x)
-            .ceil()
-            .min(window.physical_width() as f32) as u32;
-        let bottom = start
-            .y
-            .max(end.y)
-            .ceil()
-            .min(window.physical_height() as f32) as u32;
-        if right <= left || bottom <= top {
+        let Some(region) = bounds(
+            start,
+            end,
+            window.physical_width(),
+            window.physical_height(),
+        ) else {
             rectangle.display = Display::None;
             continue;
-        }
-        *selection.result.lock().unwrap() = Some(Region {
-            x: left,
-            y: top,
-            width: right - left,
-            height: bottom - top,
-        });
+        };
+        *selection.result.lock().unwrap() = Some(region);
         exit.write(AppExit::Success);
         return;
     }
 }
 
-fn show_rectangle(node: &mut Node, start: Vec2, end: Vec2) {
+pub(crate) fn bounds(start: Vec2, end: Vec2, width: u32, height: u32) -> Option<Region> {
+    let left = start.x.min(end.x).floor().max(0.) as u32;
+    let top = start.y.min(end.y).floor().max(0.) as u32;
+    let right = start.x.max(end.x).ceil().min(width as f32) as u32;
+    let bottom = start.y.max(end.y).ceil().min(height as f32) as u32;
+    (right > left && bottom > top).then(|| Region {
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+    })
+}
+
+pub(crate) fn show_rectangle(node: &mut Node, start: Vec2, end: Vec2) {
     let left = start.x.min(end.x);
     let top = start.y.min(end.y);
     node.display = Display::Flex;
