@@ -1,10 +1,14 @@
 import {Console} from "node:console";
 import {readSync, writeSync} from "node:fs";
-import {pathToFileURL} from "node:url";
+import {fileURLToPath} from "node:url";
+import {loadProject, type Handler} from "./project";
 import distribution from "./bun.json";
-import {createContext as createSdkContext, type NyraContext} from "./sdk";
+import {createContext as createSdkContext, type NyraContext, type StrategyStore, type StoredValue} from "./sdk";
 
+const protocolVersion = 7;
 const args = process.argv.slice(2);
+type Project = Awaited<ReturnType<typeof loadProject>>;
+let project: Project;
 const exit: (code: number) => never = process.exit.bind(process);
 const readBuffer = Buffer.allocUnsafe(4096);
 let input = Buffer.alloc(0);
@@ -12,7 +16,6 @@ let fatalExiting = false;
 
 interface RunSession {
     runId: string;
-    scriptPath: string;
     acceptingCalls: boolean;
     nextRequestId: number;
 }
@@ -65,7 +68,7 @@ function fatal(error: unknown): never {
         if (session) {
             session.acceptingCalls = false;
             writeMessage({
-                version: 3,
+                version: protocolVersion,
                 runId: session.runId,
                 event: "failed",
                 error: errorText(error),
@@ -82,21 +85,57 @@ process.on("uncaughtException", fatal);
 process.on("unhandledRejection", (error) => fatal(error ?? "Unhandled rejection"));
 process.stderr.on("error", () => exit(1));
 
-function captureSourceLine(scriptPath: string): number {
-    const stack = new Error().stack;
-    if (!stack) throw new Error("Unable to capture SDK instruction source line");
-    const normalizedPath = scriptPath.replaceAll("\\", "/").toLowerCase();
-    for (const frame of stack.split("\n").slice(1)) {
-        const normalizedFrame = frame.replaceAll("\\", "/");
-        const pathIndex = normalizedFrame.toLowerCase().indexOf(normalizedPath);
-        if (pathIndex === -1) continue;
-        const suffix = normalizedFrame.slice(pathIndex + normalizedPath.length);
-        const location = /^:(\d+):\d+\)?$/.exec(suffix);
-        if (!location) continue;
-        const line = Number(location[1]);
-        if (Number.isSafeInteger(line) && line > 0) return line;
+const internalPaths = [import.meta.url, "./sdk.ts", "./project.ts"]
+    .map(path => fileURLToPath(new URL(path, import.meta.url)).replaceAll("\\", "/").toLowerCase());
+
+function captureSourceLine(): number {
+    for (const frame of new Error().stack?.split("\n").slice(1) ?? []) {
+        const normalized = frame.replaceAll("\\", "/").toLowerCase();
+        if (internalPaths.some(path => normalized.includes(path))) continue;
+        const location = /\.(?:m?ts):(\d+):\d+\)?$/.exec(normalized);
+        if (location) return Number(location[1]);
     }
-    throw new Error(`Unable to locate an SDK instruction call in ${scriptPath}`);
+    throw new Error("Unable to locate the strategy source line");
+}
+
+function createStorage(strategyId: string): StrategyStore {
+    function request(kind: string, key?: string, value?: StoredValue) {
+        if (kind !== "open" && kind !== "flush" && (typeof key !== "string" || !key)) {
+            throw new Error("Expected a non-empty storage key");
+        }
+        if (kind === "set" && value === undefined) throw new Error("Cannot store undefined");
+        writeMessage({version: protocolVersion, event: "storage", strategyId, operation: {kind, key, value}});
+        const result = JSON.parse(readLine());
+        if (result.version !== protocolVersion || result.event !== "storageResult" || typeof result.ok !== "boolean") {
+            throw new Error("Invalid storage response");
+        }
+        if (!result.ok) throw new Error(result.error);
+        return result.value;
+    }
+    request("open");
+    return Object.freeze({
+        get: (key: string) => request("get", key),
+        set: (key: string, value: StoredValue) => request("set", key, value),
+        delete: (key: string) => request("delete", key),
+        flush: () => request("flush"),
+    });
+}
+
+function receive(): any {
+    while (true) {
+        const message = JSON.parse(readLine());
+        if (message?.version !== protocolVersion) throw new Error("Unexpected protocol version");
+        if (message.event !== "dispatch") return message;
+        const listener = project.listeners[message.index];
+        if (!listener) throw new Error(`Unknown strategy index: ${message.index}`);
+        const reply = {version: protocolVersion, event: "handled", index: message.index};
+        try {
+            listener.notify(message.signal);
+            writeMessage({...reply, tipText: listener.tipText()});
+        } catch (error) {
+            writeMessage({...reply, error: errorText(error)});
+        }
+    }
 }
 
 function callHost(session: RunSession, method: string, args: unknown[]): void {
@@ -105,17 +144,17 @@ function callHost(session: RunSession, method: string, args: unknown[]): void {
     }
     const id = session.nextRequestId;
     writeMessage({
-        version: 3,
+        version: protocolVersion,
         runId: session.runId,
         event: "call",
         requestId: id,
-        instruction: {line: captureSourceLine(session.scriptPath), method, args},
+        instruction: {line: captureSourceLine(), method, args},
     });
     session.nextRequestId += 1;
     let response: any;
     try {
-        response = JSON.parse(readLine());
-        if (!response || response.version !== 3 || response.runId !== session.runId ||
+        response = receive();
+        if (!response || response.version !== protocolVersion || response.runId !== session.runId ||
             response.event !== "response" || response.requestId !== id ||
             typeof response.ok !== "boolean" ||
             (response.ok ? response.error !== undefined : typeof response.error !== "string") ||
@@ -139,29 +178,23 @@ function createContext(session: RunSession): NyraContext {
     });
 }
 
-type Macro = (context: NyraContext) => unknown;
-
-async function loadMacro(scriptPath: string): Promise<Macro> {
-    const module = await import(pathToFileURL(scriptPath).href);
-    if (typeof module.default !== "function" || module.default.constructor.name === "AsyncFunction") {
-        throw new Error(`${scriptPath}: default export must be a synchronous function`);
-    }
-    return module.default;
-}
-
-function executeMacro(macro: Macro, runId: string, scriptPath: string): void {
+function executeMacro(handler: Handler, runId: string): void {
     const session: RunSession = {
         runId,
-        scriptPath,
         acceptingCalls: true,
         nextRequestId: 1,
     };
     activeRun = session;
     let failure: unknown;
+    let tipText: string | undefined;
+    let skipped = false;
     try {
-        const result = macro(createContext(session));
-        if (result && typeof (result as PromiseLike<unknown>).then === "function") {
-            throw new Error("Macro entry must not return a Promise; use synchronous SDK calls");
+        skipped = handler.notify?.({kind: "selected", runId}) === false;
+        if (!skipped) {
+            const result = handler.execute(createContext(session));
+            if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+                throw new Error("Macro entry must not return a Promise; use synchronous SDK calls");
+            }
         }
     } catch (error) {
         failure = error ?? "Macro failed";
@@ -169,40 +202,62 @@ function executeMacro(macro: Macro, runId: string, scriptPath: string): void {
         session.acceptingCalls = false;
     }
 
+    try {
+        if (!skipped) {
+            handler.notify?.(failure === undefined
+                ? {kind: "completed", runId}
+                : {kind: "failed", runId, error: errorText(failure)});
+        }
+        tipText = handler.tipText?.();
+    } catch (error) {
+        failure ??= error ?? "Failed to compute tipText";
+    }
     writeMessage({
-        version: 3,
+        version: protocolVersion,
         runId,
-        event: failure === undefined ? "completed" : "failed",
+        event: failure === undefined ? (skipped ? "skipped" : "completed") : "failed",
+        tipText,
         ...(failure === undefined ? {} : {error: errorText(failure)}),
     });
     activeRun = undefined;
 }
 
-async function runRunner(scriptPaths: string[]): Promise<void> {
-    let macros: Macro[];
+async function runRunner([entry, script]: string[]): Promise<void> {
     try {
         if (Bun.version !== distribution.version) {
             throw new Error(`Expected bundled Bun ${distribution.version}, got ${Bun.version}`);
         }
-        macros = await Promise.all(scriptPaths.map(loadMacro));
+        project = await loadProject(entry, script, createStorage);
     } catch (error) {
-        writeMessage({version: 3, event: "startupFailed", error: errorText(error)});
+        writeMessage({version: protocolVersion, event: "startupFailed", error: errorText(error)});
         exit(1);
     }
-    writeMessage({version: 3, event: "ready", scriptCount: macros.length});
+    writeMessage({
+        version: protocolVersion, event: "ready", jobs: project.jobs,
+        timeoutMs: project.timeoutMs, subscriptions: project.subscriptions,
+    });
     while (true) {
-        const message = JSON.parse(readLine());
-        if (!message || message.version !== 3 || typeof message.event !== "string") {
-            throw new Error("Invalid host command");
+        const message = receive();
+        if (message.event === "shutdown") {
+            for (const listener of project.listeners) {
+                try {
+                    listener.stop();
+                } catch (error) {
+                    console.error(errorText(error));
+                }
+            }
+            writeMessage({version: protocolVersion, event: "stopped"});
+            return;
         }
-        if (message.event === "shutdown" && Object.keys(message).length === 2) return;
         if (message.event !== "run" || Object.keys(message).some((key) => ![
-                "version", "event", "runId", "scriptId",
+                "version", "event", "runId", "strategyId",
             ].includes(key)) || typeof message.runId !== "string" ||
-            !Number.isSafeInteger(message.scriptId) || !macros[message.scriptId]) {
+            typeof message.strategyId !== "string") {
             throw new Error("Invalid run command");
         }
-        executeMacro(macros[message.scriptId], message.runId, scriptPaths[message.scriptId]);
+        const handler = project.handlers.get(message.strategyId);
+        if (!handler) throw new Error(`Unknown strategy: ${message.strategyId}`);
+        executeMacro(handler, message.runId);
     }
 }
 

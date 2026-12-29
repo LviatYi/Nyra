@@ -1,5 +1,6 @@
 /target
 /node_modules
+/.nyra/
 /.cargo/config.toml
 
 # Rustrover

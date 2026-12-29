@@ -19,8 +19,9 @@ mod perception {
     pub use crate::perception_types as types;
 }
 
-const RUNTIME_FILES: [&str; 5] = [
+const RUNTIME_FILES: [&str; 6] = [
     "runner.ts",
+    "project.ts",
     "sdk.ts",
     "context.d.ts",
     "bun.json",
@@ -59,6 +60,7 @@ macro_rules! define_sdk {
                 visited: HashSet::new(),
                 declarations: BTreeMap::new(),
             };
+            types.visit::<perception_types::TextObservation>();
             $(types.visit::<$property_type>();)*
             $($(types.visit::<$argument_type>();)*)*
             for declaration in types.declarations.into_values() {
@@ -123,10 +125,12 @@ fn main() {
         fs::write(&path, declaration).expect("failed to generate runtime/context.d.ts");
     }
 
-    let mut profile_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    for _ in 0..3 {
-        profile_dir.pop();
-    }
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let profile_dir = out_dir
+        .ancestors()
+        .find(|path| path.file_name().is_some_and(|name| name == "build"))
+        .and_then(|path| path.parent())
+        .expect("expected OUT_DIR under the Cargo profile build directory");
     let runtime_dir = profile_dir.join("runtime");
     fs::create_dir_all(&runtime_dir).expect("failed to create Cargo runtime directory");
     for file in RUNTIME_FILES {

@@ -3,6 +3,7 @@ mod global_hotkey;
 mod process_job;
 mod runner;
 pub(crate) mod sdk_types;
+mod storage;
 
 pub(crate) use global_hotkey::GlobalHotkeys;
 pub use runner::ReactionRunner;
@@ -26,21 +27,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+const PROTOCOL_VERSION: u32 = 7;
 const MAX_LINE_BYTES: usize = 16 * 1024;
 const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
-pub struct ReactionConfig {
-    pub timeout_ms: u64,
-}
-
-impl Default for ReactionConfig {
-    fn default() -> Self {
-        Self { timeout_ms: 30_000 }
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunState {
@@ -48,6 +38,7 @@ pub enum RunState {
     Running,
     CleaningUp,
     Completed,
+    Skipped,
     ScriptFailed(String),
     Failed(String),
 }
@@ -56,6 +47,7 @@ pub enum RunState {
 pub struct RunStatus {
     pub run_id: Option<String>,
     pub state: RunState,
+    tip_text: Option<(String, String)>,
 }
 
 pub struct ReactionPlugin;
@@ -78,6 +70,7 @@ fn update_runner(
     mut hotkeys: NonSendMut<GlobalHotkeys>,
     jobs: Res<JobConfig>,
     active_job: Res<ActiveJobState>,
+    mut previous: Local<Option<usize>>,
     mut exit: MessageReader<AppExit>,
 ) -> Result<(), BevyError> {
     if exit.read().next().is_some() {
@@ -86,18 +79,21 @@ fn update_runner(
         return Ok(());
     }
 
-    let reaction = active_job
-        .current_index()
+    let current = active_job.current_index();
+    let unchanged = *previous == current;
+    *previous = current;
+    let reaction = current
         .and_then(|index| jobs.0.jobs.get(index))
         .and_then(|job| job.tip().reaction.as_ref());
-    if let Some(reaction) = reaction
+    if unchanged
+        && let Some(reaction) = reaction
         && hotkeys.just_pressed(reaction.hotkey)
     {
         let hotkey = reaction.hotkey;
-        match runner.start(&reaction.script) {
+        match runner.start(&reaction.id) {
             Ok(run_id) => println!(
                 "[Reaction {run_id}] Hotkey {hotkey} triggered: {}",
-                reaction.script.display()
+                reaction.id
             ),
             Err(error) => {
                 eprintln!("[Reaction] Hotkey {hotkey} failed to trigger: {error}")
@@ -310,7 +306,7 @@ fn respond(
     result: Result<(), String>,
 ) -> Result<(), String> {
     let mut response = serde_json::json!({
-        "version": 3,
+        "version": PROTOCOL_VERSION,
         "runId": run_id,
         "event": "response",
         "requestId": request_id,

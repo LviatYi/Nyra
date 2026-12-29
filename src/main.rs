@@ -7,14 +7,14 @@ mod sensation;
 mod settings_default_values;
 
 use std::{
-    env, fs,
+    env,
     path::{Path, PathBuf},
     process::ExitCode,
 };
 
 use crate::controller::ControllerPlugin;
 use crate::job::{Job, JobConfig, Jobs, is_valid_tip_color};
-use crate::reaction::{GlobalHotkeys, ReactionConfig, ReactionPlugin, ReactionRunner, RunState};
+use crate::reaction::{GlobalHotkeys, ReactionPlugin, ReactionRunner, RunState};
 use crate::sensation::SensoryPlugin;
 use bevy::{
     prelude::*,
@@ -28,21 +28,13 @@ use bevy::{
     },
 };
 
-#[derive(serde::Deserialize)]
-struct AppConfig {
-    #[serde(flatten)]
-    jobs: Jobs,
-    #[serde(default)]
-    reaction: ReactionConfig,
-}
-
 fn main() -> ExitCode {
     if env::args_os()
         .skip(1)
         .any(|arg| arg == "--help" || arg == "-h")
     {
         println!(
-            "Usage:\n  nyra.exe [config.json] [--run-script script.ts]\n  nyra.exe --perception-record template.png [--window-title title-or-app.exe | --process-name app.exe | --screen]\n\nScripts define image conditions inline and pass them to Rust through the SDK. Script and template paths are resolved relative to the configuration file directory. Window selectors match executable filenames first, then window titles; --process-name is an alias for --window-title. Perception recording selects a region on the primary monitor, saves a PNG and prints condition parameters to paste into a script; --screen records absolute screen coordinates."
+            "Usage:\n  nyra.exe [project.ts | project.mts] [--run-strategy id | --run-script script.ts] [--watch-seconds N]\n  nyra.exe --perception-record template.png [--window-title title-or-app.exe | --process-name app.exe | --screen]\n  nyra.exe --perception-text [--window-title title-or-app.exe | --screen]\n\nLoads nyra.ts from the working directory by default. Only open trusted projects. --watch-seconds prints changes without an overlay, optionally after running a strategy. Script and template paths are relative to the project directory. Window selectors match executable filenames first, then window titles; --process-name is an alias for --window-title. Perception recording selects a region on the primary monitor, saves a PNG and prints condition parameters to paste into a script; --screen records absolute screen coordinates. --perception-text previews local OCR and prints a TypeScript observation without saving an image."
         );
         return ExitCode::SUCCESS;
     }
@@ -59,109 +51,163 @@ fn launch() -> Result<(), String> {
     configure_dpi_awareness()?;
 
     let raw_args = env::args_os().skip(1).collect::<Vec<_>>();
-    if let Some(command) = raw_args.first().and_then(|arg| arg.to_str()) {
-        match command {
-            "--perception-record" if raw_args.len() == 2 => {
-                configure_render_environment();
-                return perception::record_condition(
-                    Path::new(&raw_args[1]),
-                    perception::RecordTarget::AutoWindow,
-                );
+    if let Some(command @ ("--perception-record" | "--perception-text")) =
+        raw_args.first().and_then(|arg| arg.to_str())
+    {
+        let (template, options) = if command == "--perception-record" {
+            let path = raw_args.get(1).ok_or("Missing template path")?;
+            (Some(Path::new(path)), &raw_args[2..])
+        } else {
+            (None, &raw_args[1..])
+        };
+        let target = match options {
+            [] => perception::RecordTarget::AutoWindow,
+            [flag] if flag == "--screen" => perception::RecordTarget::Screen,
+            [flag, title] if flag == "--window-title" || flag == "--process-name" => {
+                perception::RecordTarget::Window(
+                    title
+                        .to_str()
+                        .ok_or("Window selector must be valid UTF-8")?,
+                )
             }
-            "--perception-record"
-                if raw_args.len() == 4
-                    && (raw_args[2] == "--window-title" || raw_args[2] == "--process-name") =>
-            {
-                let title = raw_args[3]
-                    .to_str()
-                    .ok_or("Window selector must be valid UTF-8")?;
-                configure_render_environment();
-                return perception::record_condition(
-                    Path::new(&raw_args[1]),
-                    perception::RecordTarget::Window(title),
-                );
-            }
-            "--perception-record" if raw_args.len() == 3 && raw_args[2] == "--screen" => {
-                configure_render_environment();
-                return perception::record_condition(
-                    Path::new(&raw_args[1]),
-                    perception::RecordTarget::Screen,
-                );
-            }
-            "--perception-record" => {
+            _ => {
                 return Err(format!(
                     "Invalid {command} arguments; use --help to see usage"
                 ));
             }
-            _ => {}
-        }
+        };
+        configure_render_environment();
+        return perception::record_condition(template, target);
     }
 
     let mut args = raw_args.into_iter();
-    let mut config_path = None;
+    let mut project_path = None;
     let mut script = None;
+    let mut strategy = None;
+    let mut watch = None;
     while let Some(arg) = args.next() {
-        if arg == "--run-script" && script.is_none() {
+        if arg == "--watch-seconds" && watch.is_none() {
+            let seconds = args
+                .next()
+                .and_then(|value| value.to_str()?.parse::<u64>().ok())
+                .filter(|value| *value > 0)
+                .ok_or("--watch-seconds requires a positive integer")?;
+            watch = Some(std::time::Duration::from_secs(seconds));
+        } else if arg == "--run-strategy" && script.is_none() && strategy.is_none() {
+            strategy = Some(
+                args.next()
+                    .and_then(|id| id.into_string().ok())
+                    .ok_or("--run-strategy requires a strategy id")?,
+            );
+        } else if arg == "--run-script" && script.is_none() && strategy.is_none() {
             script = Some(PathBuf::from(
                 args.next().ok_or("--run-script missing script path")?,
             ));
-        } else if arg.to_string_lossy().starts_with('-') || config_path.is_some() {
+        } else if arg.to_string_lossy().starts_with('-') || project_path.is_some() {
             return Err(format!(
                 "Unknown argument: {}；use --help to see usage",
                 arg.to_string_lossy()
             ));
         } else {
-            config_path = Some(PathBuf::from(arg));
+            project_path = Some(PathBuf::from(arg));
         }
     }
-    let config_path = config_path.unwrap_or_else(|| PathBuf::from("config.json"));
-    let config = load_config(&config_path)?;
-    let impression_path = std::path::absolute(&config_path).map_err(|error| error.to_string())?;
-    let impressions = perception::ImpressionStore::open(
-        impression_path
-            .parent()
-            .unwrap()
-            .join(".nyra-impressions.json"),
-    );
-    if let Some(script) = script {
-        let mut runner = ReactionRunner::new(
-            &config.reaction,
-            &config_path,
-            std::iter::once(script.clone()),
-            impressions.clone(),
-        )?;
-        let run_id = runner.start(&script)?;
-        println!("[Reaction {run_id}] RUNNING SCRIPT {}", script.display());
-        while runner.is_busy() {
-            runner.poll();
-            std::thread::sleep(std::time::Duration::from_millis(10));
+    let entry = std::path::absolute(project_path.unwrap_or_else(|| PathBuf::from("nyra.ts")))
+        .map_err(|error| error.to_string())?;
+    for path in std::iter::once(&entry).chain(script.iter()) {
+        if !matches!(
+            path.extension().and_then(|ext| ext.to_str()),
+            Some("ts" | "mts")
+        ) {
+            return Err(format!("Expected a .ts or .mts file: {}", path.display()));
         }
-        let status = runner.status();
-        match status.state {
-            RunState::Completed => println!("[Reaction {}] COMPLETED", status.run_id.unwrap()),
-            RunState::ScriptFailed(_) => {}
-            RunState::Failed(error) => return Err(format!("[Reaction {run_id}] {error}")),
-            _ => return Err(format!("[Reaction {run_id}] Runner did not exit normally")),
+    }
+    let base_dir = entry.parent().ok_or("Expected a project file")?;
+    let impressions = perception::ImpressionStore::open(base_dir.join(".nyra-impressions.json"));
+    let standalone = script.is_some();
+    if standalone && watch.is_some() {
+        return Err("--watch-seconds requires a strategy project".into());
+    }
+    let interactive = !standalone && (strategy.is_none() || watch.is_some());
+    let (mut runner, jobs) = ReactionRunner::new(&entry, script, impressions.clone(), interactive)?;
+    if standalone {
+        return run_once(&mut runner, "standalone");
+    }
+    validate_strategies(&jobs)?;
+    if let Some(id) = strategy {
+        if !jobs.jobs.iter().any(|job| {
+            job.tip()
+                .reaction
+                .as_ref()
+                .is_some_and(|reaction| reaction.id == id)
+        }) {
+            return Err(format!("No executable reaction for strategy '{id}'"));
         }
-    } else {
-        let scripts = config
-            .jobs
-            .jobs
-            .iter()
-            .filter_map(|job| {
-                job.tip()
-                    .reaction
-                    .as_ref()
-                    .map(|reaction| reaction.script.clone())
-            })
-            .collect::<Vec<_>>();
-        let runner =
-            ReactionRunner::new(&config.reaction, &config_path, scripts, impressions.clone())?;
-        configure_render_environment();
-        let base_dir = impression_path.parent().unwrap().to_path_buf();
-        run(config.jobs, runner, impressions, base_dir)?;
+        run_once(&mut runner, &id)?;
+        if watch.is_none() {
+            return runner.shutdown();
+        }
+    }
+    if let Some(duration) = watch {
+        watch_tip_text(&mut runner, &jobs, duration)?;
+        return runner.shutdown();
+    }
+    configure_render_environment();
+    run(jobs, runner, impressions)
+}
+
+fn watch_tip_text(
+    runner: &mut ReactionRunner,
+    jobs: &Jobs,
+    duration: std::time::Duration,
+) -> Result<(), String> {
+    let mut texts: Vec<_> = jobs.jobs.iter().map(|job| job.tip().text.clone()).collect();
+    for (index, text) in runner.updates.lock().unwrap().tip_text.drain() {
+        texts[index] = text;
+    }
+    for (index, text) in texts.iter().enumerate() {
+        println!("[{index}] {text}");
+    }
+    let start = std::time::Instant::now();
+    while start.elapsed() < duration {
+        runner.poll();
+        if let RunState::Failed(error) = runner.status().state {
+            return Err(error);
+        }
+        for (index, text) in runner.updates.lock().unwrap().tip_text.drain() {
+            if texts[index] != text {
+                println!("[{index}] {text}");
+                texts[index] = text;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
     }
     Ok(())
+}
+
+fn run_once(runner: &mut ReactionRunner, id: &str) -> Result<(), String> {
+    let run_id = runner.start(id)?;
+    println!("[Reaction {run_id}] Running {id}");
+    while runner.is_busy() {
+        runner.poll();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    match runner.status().state {
+        RunState::Completed | RunState::Skipped => {
+            if let Some((_, text)) = runner.take_tip_text() {
+                println!("{text}");
+            }
+            let result = if runner.status().state == RunState::Skipped {
+                "SKIPPED"
+            } else {
+                "COMPLETED"
+            };
+            println!("[Reaction {run_id}] {result}");
+            Ok(())
+        }
+        RunState::ScriptFailed(error) | RunState::Failed(error) => Err(error),
+        _ => Err("Reaction runner did not exit normally".into()),
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -212,33 +258,16 @@ fn configure_render_environment() {
     }
 }
 
-fn load_config(path: &Path) -> Result<AppConfig, String> {
-    let source = fs::read_to_string(path).map_err(|error| {
-        format!(
-            "Failed to read configuration file {}: {error}",
-            path.display()
-        )
-    })?;
-    let config: AppConfig = serde_json::from_str(&source).map_err(|error| {
-        format!(
-            "Failed to parse configuration file {}: {error}",
-            path.display()
-        )
-    })?;
-    validate_config(&config.jobs)?;
-    Ok(config)
-}
-
-fn validate_config(config: &Jobs) -> Result<(), String> {
+fn validate_strategies(config: &Jobs) -> Result<(), String> {
     if config.jobs.is_empty() {
-        return Err("Jobs in the configuration cannot be empty".into());
+        return Err("The project must define at least one strategy".into());
     }
 
     for (index, job) in config.jobs.iter().enumerate() {
-        let name = format!("jobs[{index}]");
+        let name = format!("strategies[{index}]");
         let tip = job.tip();
         if tip.text.trim().is_empty() {
-            return Err(format!("{name}.tip.text cannot be empty"));
+            return Err(format!("{name}.tipText cannot be empty"));
         }
         match job {
             Job::Interval {
@@ -247,10 +276,10 @@ fn validate_config(config: &Jobs) -> Result<(), String> {
                 ..
             } => {
                 if *interval == 0 {
-                    return Err(format!("{name}.interval must be greater than 0"));
+                    return Err(format!("{name}.trigger.seconds must be greater than 0"));
                 }
                 if show_time.is_some_and(|show_time| show_time == 0) {
-                    return Err(format!("{name}.showTime must be greater than 0"));
+                    return Err(format!("{name}.trigger.showTime must be greater than 0"));
                 }
             }
             Job::Initiative { .. } => {}
@@ -258,7 +287,7 @@ fn validate_config(config: &Jobs) -> Result<(), String> {
         if let Some(color) = tip.color.as_deref()
             && !is_valid_tip_color(color)
         {
-            return Err(format!("{name}.tip.color must use format like #RRGGBB"));
+            return Err(format!("{name}.color must use format like #RRGGBB"));
         }
     }
 
@@ -269,19 +298,24 @@ fn run(
     config: Jobs,
     runner: ReactionRunner,
     impressions: perception::ImpressionStore,
-    base_dir: PathBuf,
 ) -> Result<(), String> {
-    let job_manager = controller::JobManager::prepare(&config, &base_dir, &impressions)?;
     let menu_actions = sensation::tip_overlay::MenuActions::default();
     let (screen_width, screen_height) = primary_screen_size();
+    let mut assets = AssetPlugin::default();
+    let asset_dir = env::current_dir()
+        .map_err(|error| error.to_string())?
+        .join("assets");
+    if asset_dir.join("sensation/sensation_config.json").is_file() {
+        assets.file_path = asset_dir.to_string_lossy().into_owned();
+    }
     let mut app = App::new();
     app.insert_resource(ClearColor(Color::NONE))
         .insert_resource(JobConfig(config))
-        .insert_resource(job_manager)
         .insert_resource(runner)
         .insert_resource(menu_actions)
         .add_plugins(
             DefaultPlugins
+                .set(assets)
                 .set(RenderPlugin {
                     render_creation: WgpuSettings {
                         backends: Some(Backends::DX12),

@@ -98,6 +98,20 @@ impl Default for CaptureTarget {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum TextObservation {
+    Text {
+        region: Region,
+        #[serde(default)]
+        #[ts(as = "Option<CaptureTarget>", optional)]
+        target: CaptureTarget,
+        #[serde(rename = "pollIntervalMs")]
+        #[ts(optional)]
+        poll_interval_ms: Option<u64>,
+    },
+}
+
 /// An image match configured directly in TypeScript, used before an input action.
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -107,7 +121,7 @@ pub struct ImageCondition {
     #[serde(default)]
     #[ts(as = "Option<CaptureTarget>", optional)]
     pub target: CaptureTarget,
-    /// Template image path, relative to the main configuration directory unless absolute.
+    /// Template image path, relative to the TypeScript project directory unless absolute.
     pub template: String,
     /// Image anchor, defaulting to the top-left corner.
     #[serde(default)]

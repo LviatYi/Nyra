@@ -12,5 +12,5 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["runtime/**/*.ts", "examples/**/*.ts"]
+  "include": ["nyra.ts", "runtime/**/*.ts", "examples/**/*.ts"]
 }

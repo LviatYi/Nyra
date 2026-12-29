@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use bevy::prelude::Resource;
 use global_hotkey::hotkey::HotKey;
 use serde::{Deserialize, Deserializer, de};
@@ -37,6 +35,12 @@ pub enum Job {
 }
 
 impl Job {
+    pub fn tip_mut(&mut self) -> &mut Tip {
+        match self {
+            Self::Interval { tip, .. } | Self::Initiative { tip, .. } => tip,
+        }
+    }
+
     pub fn tip(&self) -> &Tip {
         match self {
             Self::Interval { tip, .. } => tip,
@@ -50,7 +54,7 @@ impl Job {
 pub struct TipReaction {
     #[serde(deserialize_with = "deserialize_hotkey")]
     pub hotkey: HotKey,
-    pub script: PathBuf,
+    pub id: String,
 }
 
 fn deserialize_hotkey<'de, D>(deserializer: D) -> Result<HotKey, D::Error>
@@ -79,7 +83,7 @@ pub fn is_valid_tip_color(color: &str) -> bool {
         && color[1..].bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 pub struct Jobs {
     pub jobs: Vec<Job>,
 }

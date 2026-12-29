@@ -66,7 +66,7 @@ export type ImageAnchor = { x: number, y: number, };
  */
 export type ImageCondition = { kind: "image", target?: CaptureTarget, 
 /**
- * Template image path, relative to the main configuration directory unless absolute.
+ * Template image path, relative to the TypeScript project directory unless absolute.
  */
 template: string, 
 /**
@@ -139,6 +139,8 @@ x: number,
  * Vertical physical pixel coordinate.
  */
 y: number, };
+
+export type TextObservation = { "kind": "text", region: Region, target?: CaptureTarget, pollIntervalMs?: number, };
 
 /**
  * A blocking prerequisite for an input action.

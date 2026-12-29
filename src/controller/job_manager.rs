@@ -1,35 +1,11 @@
 use crate::{
-    job::{Job, JobConfig, Jobs},
-    perception::{ImageCondition, ImpressionStore},
+    job::{Job, JobConfig},
     reaction::ReactionRunner,
-    reaction::sdk_types::UiCondition,
 };
 use bevy::prelude::*;
-use std::{
-    path::Path,
-    sync::Mutex,
-    time::{Duration, Instant},
-};
+use std::time::Duration;
 
 const INITIATIVE_ROTATION: Duration = Duration::from_secs(5);
-
-enum InitiativeCondition {
-    Image {
-        matcher: Mutex<ImageCondition>,
-        interval: Duration,
-        next_poll: Instant,
-    },
-    Delay {
-        ready_at: Instant,
-    },
-}
-
-struct InitiativeRuntime {
-    index: usize,
-    condition: InitiativeCondition,
-    matched: bool,
-    last_error: Option<String>,
-}
 
 pub(crate) struct ActiveJob {
     pub(crate) current_index: usize,
@@ -92,119 +68,12 @@ impl JobRuntimeState {
 #[derive(Resource, Default)]
 pub(crate) struct JobManager {
     jobs: Vec<JobRuntimeState>,
-    initiative: Vec<InitiativeRuntime>,
-    next_poll: usize,
+    eligible: Vec<usize>,
     rotation_at: Option<Duration>,
     suspended_interval: Option<(usize, Duration)>,
-    sleeping: bool,
 }
 
 impl JobManager {
-    fn set_sleeping(&mut self, sleeping: bool) {
-        if self.sleeping == sleeping {
-            return;
-        }
-        self.sleeping = sleeping;
-        if !sleeping {
-            let now = Instant::now();
-            for item in &mut self.initiative {
-                if let InitiativeCondition::Image { next_poll, .. } = &mut item.condition {
-                    item.matched = false;
-                    *next_poll = now;
-                }
-            }
-        }
-    }
-    pub(crate) fn prepare(
-        config: &Jobs,
-        base_dir: &Path,
-        impressions: &ImpressionStore,
-    ) -> Result<Self, String> {
-        let mut manager = Self::default();
-        let now = Instant::now();
-        for (index, job) in config.jobs.iter().enumerate() {
-            let Job::Initiative { condition, .. } = job else {
-                continue;
-            };
-            let condition = match condition {
-                UiCondition::Delay(delay) => InitiativeCondition::Delay {
-                    ready_at: now
-                        .checked_add(Duration::from_millis(delay.duration_ms))
-                        .ok_or_else(|| format!("jobs[{index}].condition duration is too large"))?,
-                },
-                UiCondition::Image(image) => {
-                    let interval = Duration::from_millis(image.poll_interval_ms());
-                    if now.checked_add(interval).is_none() {
-                        return Err(format!(
-                            "jobs[{index}].condition poll interval is too large"
-                        ));
-                    }
-                    let matcher =
-                        ImageCondition::prepare(image.clone(), base_dir, impressions.clone())
-                            .map_err(|error| format!("jobs[{index}].condition: {error}"))?;
-                    InitiativeCondition::Image {
-                        matcher: Mutex::new(matcher),
-                        interval,
-                        next_poll: now,
-                    }
-                }
-            };
-            manager.initiative.push(InitiativeRuntime {
-                index,
-                condition,
-                matched: false,
-                last_error: None,
-            });
-        }
-        Ok(manager)
-    }
-
-    fn poll_initiatives(&mut self) {
-        let now = Instant::now();
-        for item in &mut self.initiative {
-            if let InitiativeCondition::Delay { ready_at } = &item.condition {
-                item.matched = now >= *ready_at;
-            }
-        }
-        let count = self.initiative.len();
-        for step in 0..count {
-            let index = (self.next_poll + step) % count;
-            let item = &mut self.initiative[index];
-            let InitiativeCondition::Image {
-                matcher,
-                interval,
-                next_poll,
-            } = &mut item.condition
-            else {
-                continue;
-            };
-            if now < *next_poll {
-                continue;
-            }
-            let result = matcher
-                .lock()
-                .map_err(|_| "Image condition state is unavailable".to_string())
-                .and_then(|image| image.matches());
-            let completed_at = Instant::now();
-            *next_poll = completed_at.checked_add(*interval).unwrap_or(completed_at);
-            match result {
-                Ok(value) => {
-                    item.matched = value == Some(true);
-                    item.last_error = None;
-                }
-                Err(error) => {
-                    item.matched = false;
-                    if item.last_error.as_deref() != Some(error.as_str()) {
-                        eprintln!("[Initiative job {}] {error}", item.index);
-                        item.last_error = Some(error);
-                    }
-                }
-            }
-            self.next_poll = (index + 1) % count;
-            break;
-        }
-    }
-
     fn eval_update_at(
         &mut self,
         config: &JobConfig,
@@ -222,15 +91,7 @@ impl JobManager {
             };
         }
 
-        let eligible = self
-            .initiative
-            .iter()
-            .filter(|item| {
-                item.matched
-                    && matches!(config.0.jobs.get(item.index), Some(Job::Initiative { .. }))
-            })
-            .map(|item| item.index)
-            .collect::<Vec<_>>();
+        let eligible = &self.eligible;
         if !eligible.is_empty() {
             let current = state
                 .current_index()
@@ -368,19 +229,19 @@ impl JobManager {
     }
 }
 
-pub(super) fn update_job_sleep(runner: Res<ReactionRunner>, mut manager: ResMut<JobManager>) {
-    let sleeping = runner.is_busy();
-    if manager.sleeping != sleeping {
-        manager.set_sleeping(sleeping);
+pub(super) fn apply_updates(
+    runner: Res<ReactionRunner>,
+    mut manager: ResMut<JobManager>,
+    mut jobs: ResMut<JobConfig>,
+) {
+    let mut updates = runner.updates.lock().unwrap();
+    manager.eligible.clear();
+    manager.eligible.extend(updates.eligible.iter().copied());
+    for (index, text) in updates.tip_text.drain() {
+        if jobs.0.jobs[index].tip().text != text {
+            jobs.0.jobs[index].tip_mut().text = text;
+        }
     }
-}
-
-pub(super) fn jobs_are_awake(manager: Res<JobManager>) -> bool {
-    !manager.sleeping
-}
-
-pub(super) fn poll_initiatives(mut manager: ResMut<JobManager>) {
-    manager.poll_initiatives();
 }
 
 pub(super) fn process_jobs(

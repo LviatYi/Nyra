@@ -1,9 +1,10 @@
+pub(crate) mod events;
 mod job_manager;
 
-pub(crate) use job_manager::{ActiveJobState, JobManager};
+pub(crate) use job_manager::ActiveJobState;
 
 use bevy::prelude::*;
-use job_manager::{jobs_are_awake, poll_initiatives, process_jobs, update_job_sleep};
+use job_manager::{JobManager, apply_updates, process_jobs};
 
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct JobProcessing;
@@ -16,13 +17,7 @@ impl Plugin for ControllerPlugin {
             .init_resource::<JobManager>()
             .add_systems(
                 Update,
-                (
-                    update_job_sleep,
-                    poll_initiatives.run_if(jobs_are_awake),
-                    process_jobs.run_if(jobs_are_awake),
-                )
-                    .chain()
-                    .in_set(JobProcessing),
+                (apply_updates, process_jobs).chain().in_set(JobProcessing),
             );
     }
 }

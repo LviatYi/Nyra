@@ -10,7 +10,7 @@ use super::{
         BorderProgress, BorderTrack, CountdownText,
     },
     style::{border_track_color, color_material, set_material_color, tip_color},
-    text_scroll::{TextScroll, TipTextViewport},
+    text_scroll::TextScroll,
 };
 use crate::sensation::sensation_config::{
     SensationConfig, SensationConfigHandle, layer_color, layer_sprite,
@@ -43,14 +43,22 @@ pub(super) struct NoticeWorldRoot;
 #[derive(Component, Default, Clone)]
 pub(super) struct NoticeUiBoard;
 
+const TEXT_HEIGHT: f32 = 32.0;
+const SHORTCUT_WIDTH: f32 = 96.0;
+const SHORTCUT_HEIGHT: f32 = 12.0;
+const SUBTITLE_FADE_DURATION: f32 = 0.09;
+
+/// 主文本
 #[derive(Component, Default, Clone)]
-pub(super) struct TipText;
+pub(super) struct TipMainText;
+
+/// 副文本
 #[derive(Component, Default, Clone)]
 pub(super) struct TipSubtitle;
+
 #[derive(Component, Default, Clone)]
-pub(super) struct TipShortcut;
-#[derive(Component, Default, Clone)]
-pub(super) struct TipSubtitleSuffix;
+pub(super) struct TipSubtitleRow;
+
 #[derive(Component, Default, Clone)]
 pub(super) struct IconMarker;
 #[derive(Component, Default, Clone)]
@@ -196,61 +204,54 @@ pub(super) fn setup_overlay(
                 Node {
                     position_type: PositionType::Absolute,
                     left: px(66),
-                    top: px(9),
+                    top: px((WINDOW_HEIGHT as f32 - TEXT_HEIGHT) * 0.5),
                     width: px(123),
-                    height: px(22),
-                    align_items: AlignItems::Center,
-                    justify_content: JustifyContent::FlexStart,
-                    overflow: Overflow::clip(),
+                    height: px(TEXT_HEIGHT),
+                    flex_direction: FlexDirection::Column,
+                    align_items: AlignItems::FlexStart,
                 }
-                TipTextViewport
                 Pickable::IGNORE
                 Children [
-                    Text
-                    TextFont {
-                        font: FontSourceTemplate::Generic(GenericFontFamily::SystemUi),
-                        font_size: FontSize::Px(13.0),
-                    }
-                    TextColor(Color::srgb(0.94, 0.96, 1.0))
-                    TextLayout::no_wrap()
+                    @TextScroll::scene(bsn! {
+                        Text
+                        TextFont {
+                            font: FontSourceTemplate::Generic(GenericFontFamily::SystemUi),
+                            font_size: FontSize::Px(13.0),
+                        }
+                        TextColor(Color::srgb(0.94, 0.96, 1.0))
+                        TipMainText
+                    })
                     Node {
-                        flex_shrink: 0.0,
+                        width: percent(100),
+                        flex_grow: 1.0,
+                        flex_basis: px(0),
+                        min_height: px(0),
                     }
-                    TextScroll
-                    TipText
-                    Pickable::IGNORE
-                ]
-                --
-                Text("")
-                TextFont {
-                    font: FontSourceTemplate::Generic(GenericFontFamily::SystemUi),
-                    font_size: FontSize::Px(4.0),
-                }
-                TextColor(Color::srgb(0.94, 0.96, 1.0))
-                TextLayout::no_wrap()
-                Node {
-                    position_type: PositionType::Absolute,
-                    left: px(66),
-                    top: px(22),
-                    width: px(123),
-                    overflow: Overflow::clip(),
-                }
-                TipSubtitle
-                Pickable::IGNORE
-                Children [
-                    TextSpan("")
-                    TextFont {
-                        font: FontSourceTemplate::Generic(GenericFontFamily::SystemUi),
-                        font_size: FontSize::Px(7.0),
-                    }
-                    TipShortcut
                     --
-                    TextSpan("")
-                    TextFont {
-                        font: FontSourceTemplate::Generic(GenericFontFamily::SystemUi),
-                        font_size: FontSize::Px(4.0),
+                    Node {
+                        display: Display::None,
+                        width: px(SHORTCUT_WIDTH),
+                        height: px(SHORTCUT_HEIGHT),
+                        flex_shrink: 0.0,
+                        align_items: AlignItems::Center,
+                        overflow: Overflow::clip(),
                     }
-                    TipSubtitleSuffix
+                    TipSubtitleRow
+                    Pickable::IGNORE
+                    Children [
+                        Text
+                        TextFont {
+                            font: FontSourceTemplate::Generic(GenericFontFamily::SystemUi),
+                            font_size: FontSize::Px(9.0),
+                        }
+                        TextColor(Color::srgb(0.94, 0.96, 1.0))
+                        TextLayout::no_wrap()
+                        Node {
+                            flex_shrink: 0.0,
+                        }
+                        TipSubtitle
+                        Pickable::IGNORE
+                    ]
                 ]
                 --
                 Text("--")
@@ -262,7 +263,7 @@ pub(super) fn setup_overlay(
                 Node {
                     position_type: PositionType::Absolute,
                     right: percent(8),
-                    bottom: percent(4),
+                    bottom: percent(3),
                 }
                 CountdownText
                 Pickable::IGNORE
@@ -316,6 +317,41 @@ pub(super) fn setup_overlay(
     });
 }
 
+pub(super) fn sync_tip_subtitle(
+    time: Res<Time<Real>>,
+    mut row: Single<&mut Node, With<TipSubtitleRow>>,
+    subtitle: Single<
+        (Ref<Text>, &ComputedNode, &mut UiTransform, &mut TextColor),
+        With<TipSubtitle>,
+    >,
+) {
+    let (text, measured, mut subtitle_transform, mut color) = subtitle.into_inner();
+    if text.is_changed() {
+        row.display = if text.0.is_empty() {
+            Display::None
+        } else {
+            Display::Flex
+        };
+        // Wait for the new text's natural size before revealing it.
+        color.0.set_alpha(0.0);
+        return;
+    }
+    let size = measured.size() * measured.inverse_scale_factor();
+    if text.0.is_empty() || size.min_element() <= 0.0 {
+        return;
+    }
+    let scale = (SHORTCUT_WIDTH / size.x)
+        .min(SHORTCUT_HEIGHT / size.y)
+        .min(1.0);
+    subtitle_transform.scale = Vec2::splat(scale);
+    // Scaling is centered by default. Preserve the shared left edge.
+    subtitle_transform.translation.x = px((scale - 1.0) * size.x * 0.5);
+    if color.0.alpha() < 1.0 {
+        let alpha = (color.0.alpha() + time.delta_secs() / SUBTITLE_FADE_DURATION).min(1.0);
+        color.0.set_alpha(alpha);
+    }
+}
+
 pub(super) fn sync_notice(
     (jobs, state, presentation): (
         Res<JobConfig>,
@@ -325,13 +361,8 @@ pub(super) fn sync_notice(
     config: Res<SensationConfigHandle>,
     visual_assets: Res<Assets<SensationConfig>>,
     asset_server: Res<AssetServer>,
-    mut text: Single<&mut Text, (With<TipText>, Without<TipSubtitle>)>,
-    mut subtitle: Single<&mut Text, (With<TipSubtitle>, Without<TipText>)>,
-    (mut shortcut_text, mut subtitle_suffix): (
-        Single<&mut TextSpan, (With<TipShortcut>, Without<TipSubtitleSuffix>)>,
-        Single<&mut TextSpan, (With<TipSubtitleSuffix>, Without<TipShortcut>)>,
-    ),
-    mut viewport: Single<&mut Node, (With<TipTextViewport>, Without<TipSubtitle>)>,
+    mut text: Single<&mut Text, (With<TipMainText>, Without<TipSubtitle>)>,
+    mut subtitle: Single<&mut Text, (With<TipSubtitle>, Without<TipMainText>)>,
     mut head: Single<&mut Visibility, With<BorderHead>>,
     runner: Option<Res<ReactionRunner>>,
     hotkeys: Option<NonSend<GlobalHotkeys>>,
@@ -383,27 +414,13 @@ pub(super) fn sync_notice(
                 .as_ref()
                 .is_some_and(|hotkeys| hotkeys.is_registered(reaction.hotkey))
         });
-    let (caption, key, suffix) =
-        if initiative && runner.as_ref().is_some_and(|runner| runner.is_busy()) {
-            ("正在工作中", String::new(), "")
-        } else if let Some(reaction) = shortcut {
-            ("按下 ", compact_hotkey(reaction.hotkey), " 以应对")
-        } else if initiative {
-            ("暂无可用快捷键", String::new(), "")
-        } else {
-            ("", String::new(), "")
-        };
+    let caption = shortcut
+        .filter(|_| !runner.as_ref().is_some_and(|runner| runner.is_busy()))
+        .map(|reaction| compact_hotkey(reaction.hotkey))
+        .unwrap_or_default();
     if subtitle.0 != caption {
-        subtitle.0 = caption.to_owned();
+        subtitle.0 = caption;
     }
-    if shortcut_text.0 != key {
-        shortcut_text.0 = key;
-    }
-    if subtitle_suffix.0 != suffix {
-        subtitle_suffix.0 = suffix.to_owned();
-    }
-    viewport.top = px(if subtitle.0.is_empty() { 9 } else { 3 });
-    viewport.height = px(if subtitle.0.is_empty() { 22 } else { 18 });
     **head = if banner || initiative {
         Visibility::Hidden
     } else {

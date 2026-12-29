@@ -9,7 +9,9 @@ use bevy::{
         render_resource::{Extent3d, TextureDimension, TextureFormat},
         settings::{Backends, WgpuSettings},
     },
-    window::{MonitorSelection, PrimaryWindow, WindowLevel, WindowMode, WindowResolution},
+    window::{
+        MonitorSelection, PrimaryWindow, WindowEvent, WindowLevel, WindowMode, WindowResolution,
+    },
 };
 use std::sync::{Arc, Mutex};
 
@@ -118,7 +120,7 @@ fn setup(
         },
         BackgroundColor(Color::srgba(0.02, 0.02, 0.02, 0.86)),
         children![(
-            Text::new("Drag to record a condition region · Esc to cancel"),
+            Text::new("Drag to select a region · Esc to cancel"),
             TextColor(Color::WHITE),
             TextFont {
                 font_size: FontSize::Px(18.0),
@@ -141,7 +143,8 @@ fn setup(
 }
 
 fn select_with_mouse(
-    mouse: Res<ButtonInput<MouseButton>>,
+    mut events: MessageReader<WindowEvent>,
+    mut cursor: Local<Option<Vec2>>,
     keyboard: Res<ButtonInput<KeyCode>>,
     window: Single<&Window, With<PrimaryWindow>>,
     mut rectangle: Single<&mut Node, With<SelectionRectangle>>,
@@ -153,24 +156,31 @@ fn select_with_mouse(
         return;
     }
 
-    let cursor = window.physical_cursor_position();
-    if mouse.just_pressed(MouseButton::Left) {
-        selection.start = cursor;
-    }
-
-    if let (Some(start), Some(current)) = (selection.start, cursor)
-        && mouse.pressed(MouseButton::Left)
-    {
-        show_rectangle(&mut rectangle, start, current);
-    }
-
-    if mouse.just_released(MouseButton::Left) {
-        let Some(start) = selection.start.take() else {
-            return;
-        };
-        let Some(end) = cursor else {
+    for event in events.read() {
+        match event {
+            WindowEvent::CursorMoved(moved) => {
+                let position = moved.position * window.scale_factor();
+                *cursor = Some(position);
+                if let Some(start) = selection.start {
+                    show_rectangle(&mut rectangle, start, position);
+                }
+                continue;
+            }
+            WindowEvent::CursorLeft(_) => {
+                *cursor = None;
+                continue;
+            }
+            WindowEvent::MouseButtonInput(input) if input.button == MouseButton::Left => {
+                if input.state.is_pressed() {
+                    selection.start = *cursor;
+                    continue;
+                }
+            }
+            _ => continue,
+        }
+        let (Some(start), Some(end)) = (selection.start.take(), *cursor) else {
             rectangle.display = Display::None;
-            return;
+            continue;
         };
         let left = start.x.min(end.x).floor().max(0.0) as u32;
         let top = start.y.min(end.y).floor().max(0.0) as u32;
@@ -186,7 +196,7 @@ fn select_with_mouse(
             .min(window.physical_height() as f32) as u32;
         if right <= left || bottom <= top {
             rectangle.display = Display::None;
-            return;
+            continue;
         }
         *selection.result.lock().unwrap() = Some(Region {
             x: left,
@@ -195,6 +205,7 @@ fn select_with_mouse(
             height: bottom - top,
         });
         exit.write(AppExit::Success);
+        return;
     }
 }
 

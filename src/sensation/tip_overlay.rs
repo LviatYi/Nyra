@@ -14,10 +14,10 @@ use crate::sensation::tip_overlay::menu::ActionMenu;
 use crate::sensation::tip_overlay::progress_border::{
     render_border, sync_border_playback, sync_countdown_text,
 };
-use crate::sensation::tip_overlay::text_scroll::animate_tip_text;
+use crate::sensation::tip_overlay::text_scroll::animate_text_scroll;
 use crate::sensation::tip_overlay::view::{
     NoticePlacement, setup_overlay, sync_icon_placeholder, sync_notice, sync_overlay_hit_test,
-    sync_overlay_position, sync_overlay_visibility,
+    sync_overlay_position, sync_overlay_visibility, sync_tip_subtitle,
 };
 use bevy::app::{App, PreUpdate, Update};
 use bevy::prelude::*;
@@ -45,11 +45,12 @@ pub(super) fn configure(app: &mut App) {
             Update,
             (
                 (
-                    sync_notice,
+                    sync_notice.after(MenuProcessing),
+                    sync_tip_subtitle,
                     sync_overlay_visibility,
                     sync_countdown_text,
                     sync_icon_placeholder,
-                    animate_tip_text,
+                    animate_text_scroll,
                 )
                     .chain()
                     .after(JobProcessing)

@@ -1,18 +1,20 @@
 import type {
     ActionStep,
-    AfterAction, ClickRepeatOption,
+    AfterAction,
+    ClickRepeatOption,
     DelayCondition,
     ImageCondition as NativeImageCondition,
     ImagePosition,
-    Region,
     InputAction,
     NyraContext as NativeContext,
+    Region,
     ScreenPoint,
+    TextObservation,
 } from "./context";
 
 export type {
     ActionStep, AfterAction, CaptureTarget, DelayCondition, InputAction,
-    ImageAnchor, ImagePosition, MonitorConfig, PositionUnit, Region, ScreenPoint,
+    ImageAnchor, ImagePosition, MonitorConfig, PositionUnit, Region, ScreenPoint, TextObservation,
 } from "./context";
 
 /** Position and region are mutually exclusive. */
@@ -23,6 +25,83 @@ export type ImageCondition = Omit<NativeImageCondition, "search"> & {search?: Im
 
 /** Image conditions contain their target, template and matching settings directly. */
 export type UiCondition = DelayCondition | ImageCondition;
+
+export type StoredValue = string | number | boolean | null | StoredValue[] | { [key: string]: StoredValue };
+
+export interface StrategyStore {
+    get(key: string): StoredValue | undefined;
+
+    set(key: string, value: StoredValue): void;
+
+    delete(key: string): void;
+
+    flush(): void;
+}
+
+export interface StrategyState {
+    readonly storage: StrategyStore;
+}
+
+export type StrategyContext = NyraContext & StrategyState;
+
+export interface StrategySetup extends StrategyState {
+    every(periodMs: number): void;
+
+    observe(name: string, condition: UiCondition | TextObservation): void;
+}
+
+export type ObservationStatus = "matched" | "notMatched" | "unknown" | "error";
+
+export type StrategyEvent =
+    | { kind: "timer"; elapsedMs: number }
+    | { kind: "condition"; name: string; status: ObservationStatus; previous: boolean | null; capturedAt: number }
+    | { kind: "text"; name: string; capturedAt: number; status: "read"; text: string }
+    | { kind: "text"; name: string; capturedAt: number; status: "empty" | "unknown" | "error"; text: null }
+    | { kind: "selected"; runId: string }
+    | { kind: "completed"; runId: string }
+    | { kind: "failed"; runId: string; error: string };
+
+interface Interval {
+    kind: "interval";
+    seconds: number;
+    showTime: number;
+}
+
+export interface Strategy {
+    id: string;
+    trigger: Interval | UiCondition;
+    tipText: string | ((state: StrategyState) => string);
+
+    onStart?(ctx: StrategySetup): void;
+
+    onEvent?(ctx: StrategyState, event: StrategyEvent): void | false;
+
+    onStop?(ctx: StrategyState): void;
+
+    color?: string;
+    icon?: string;
+    reaction?: {
+        hotkey: string;
+        execute(ctx: StrategyContext): void;
+    };
+}
+
+export interface NyraProject {
+    strategies: readonly Strategy[];
+    timeoutMs?: number;
+}
+
+export function defineNyra(project: NyraProject): NyraProject {
+    return project;
+}
+
+export function defineStrategy(strategy: Strategy): Strategy {
+    return strategy;
+}
+
+export function interval(seconds: number, showTime = seconds): Interval {
+    return {kind: "interval", seconds, showTime};
+}
 
 /** Undefined inherits the context default; null explicitly disables a phase. */
 export interface ActionOptions {

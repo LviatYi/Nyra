@@ -17,6 +17,7 @@ ts-rs = "12.0.1"
 [target.'cfg(windows)'.dependencies]
 global-hotkey = "0.9.0"
 raw-window-handle = "0.6.2"
+windows = { version = "0.62.2", features = ["Graphics_Imaging", "Media_Ocr", "Security_Cryptography", "Storage_Streams"] }
 windows-sys = {
     version = "0.61.2",
     features = [

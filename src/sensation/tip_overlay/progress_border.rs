@@ -60,6 +60,7 @@ pub(super) struct BorderHead;
 #[derive(Component, Default, Clone)]
 pub(super) struct BorderHeadGlow(pub(super) f32);
 
+/// 倒计时文本
 #[derive(Component, Default, Clone)]
 pub(super) struct CountdownText;
 

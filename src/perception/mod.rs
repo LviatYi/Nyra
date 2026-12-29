@@ -1,4 +1,6 @@
 mod impression;
+mod text;
+pub(crate) use text::TextReader;
 #[cfg(target_os = "windows")]
 mod scaled;
 mod selector;
@@ -243,8 +245,16 @@ impl ImageCondition {
         };
         let started = std::time::Instant::now();
         let (image, search) = match capture_target(
-            &self.config,
-            self.template.size().map_err(|error| error.to_string())?,
+            &self.config.target,
+            &self.config.search,
+            if self.config.scale_invariant {
+                None
+            } else {
+                Some((
+                    self.template.size().map_err(|error| error.to_string())?,
+                    self.config.anchor,
+                ))
+            },
         )? {
             Capture::Unavailable => return Ok(None),
             Capture::NoCandidates => return Ok(Some(false)),
@@ -399,12 +409,13 @@ struct WindowBounds {
 
 #[cfg(target_os = "windows")]
 pub fn record_condition(
-    template_path: &Path,
+    template_path: Option<&Path>,
     record_target: RecordTarget<'_>,
 ) -> Result<(), String> {
-    if template_path
-        .extension()
-        .is_none_or(|extension| extension != "png")
+    if let Some(template_path) = template_path
+        && template_path
+            .extension()
+            .is_none_or(|extension| extension != "png")
     {
         return Err(format!(
             "Perception template path must use the .png extension: {}",
@@ -512,6 +523,15 @@ pub fn record_condition(
         )
     };
 
+    let Some(template_path) = template_path else {
+        let text = text::preview(template, region.width, region.height)?;
+        println!("[Perception] OCR: {text:?}");
+        println!(
+            "ctx.observe(\"countdown\", {{\n    kind: \"text\",\n    target: {target_source},\n    region: {{x: {position_x}, y: {position_y}, width: {}, height: {}}},\n    pollIntervalMs: {DEFAULT_POLL_INTERVAL_MS},\n}});",
+            region.width, region.height
+        );
+        return Ok(());
+    };
     let template_directory = template_path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -550,7 +570,7 @@ pub fn record_condition(
     })?;
     let template = template_path.to_string_lossy();
     println!(
-        "[Perception] Image: {}\nCopy this condition into your script's before option (template path is relative to the main configuration directory):\n{{\n    kind: \"image\",\n    target: {target_source},\n    search: {{kind: \"position\", position: {{x: {position_x}, y: {position_y}}}}},\n    template: {template:?},\n    threshold: {DEFAULT_THRESHOLD},\n    pollIntervalMs: {DEFAULT_POLL_INTERVAL_MS},\n}}",
+        "[Perception] Image: {}\nCopy this condition into your script's before option (template path is relative to the TypeScript project directory):\n{{\n    kind: \"image\",\n    target: {target_source},\n    search: {{kind: \"position\", position: {{x: {position_x}, y: {position_y}}}}},\n    template: {template:?},\n    threshold: {DEFAULT_THRESHOLD},\n    pollIntervalMs: {DEFAULT_POLL_INTERVAL_MS},\n}}",
         template_path.display()
     );
     println!(
@@ -561,7 +581,7 @@ pub fn record_condition(
 
 #[cfg(not(target_os = "windows"))]
 pub fn record_condition(
-    _template_path: &Path,
+    _template_path: Option<&Path>,
     _record_target: RecordTarget<'_>,
 ) -> Result<(), String> {
     Err("Perception recording currently requires Windows".into())
@@ -611,7 +631,15 @@ fn validate_condition(condition: &ConditionConfig) -> Result<(), String> {
     {
         return Err("Image condition requires 0 < pollIntervalMs <= timeoutMs".into());
     }
-    match &condition.target {
+    validate_target(&condition.target)?;
+    if condition.template.trim().is_empty() {
+        return Err("Image condition template cannot be empty".into());
+    }
+    Ok(())
+}
+
+fn validate_target(target: &CaptureTarget) -> Result<(), String> {
+    match target {
         CaptureTarget::FullScreen { monitor_name } => {
             if monitor_name
                 .as_ref()
@@ -633,9 +661,6 @@ fn validate_condition(condition: &ConditionConfig) -> Result<(), String> {
             }
         }
         CaptureTarget::Window { title } => validate_window_selector(title)?,
-    }
-    if condition.template.trim().is_empty() {
-        return Err("Image condition template cannot be empty".into());
     }
     Ok(())
 }
@@ -702,11 +727,12 @@ enum Capture {
 
 #[cfg(target_os = "windows")]
 fn capture_target(
-    config: &ConditionConfig,
-    template_size: opencv::core::Size,
+    target: &CaptureTarget,
+    search: &Option<ImageSearch>,
+    fixed_template: Option<(opencv::core::Size, ImageAnchor)>,
 ) -> Result<Capture, String> {
     use opencv::core::{Rect, Size};
-    let (width, height, window, monitor) = match &config.target {
+    let (width, height, window, monitor) = match target {
         CaptureTarget::FullScreen { monitor_name } => {
             let monitor = match monitor_name.as_deref() {
                 Some(name) => monitor_by_name(name)?,
@@ -737,9 +763,9 @@ fn capture_target(
         i32::try_from(width).map_err(|_| "Target width is too large")?,
         i32::try_from(height).map_err(|_| "Target height is too large")?,
     );
-    let search = resolve_search(&config.search, width, height)?;
-    let area = if !config.scale_invariant {
-        match candidate_region(frame_size, template_size, search, config.anchor) {
+    let search = resolve_search(search, width, height)?;
+    let area = if let Some((template_size, anchor)) = fixed_template {
+        match candidate_region(frame_size, template_size, search, anchor) {
             Some(area) => area,
             None => return Ok(Capture::NoCandidates),
         }
