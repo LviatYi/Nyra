@@ -1,11 +1,11 @@
 import {Console} from "node:console";
 import {readSync, writeSync} from "node:fs";
 import {fileURLToPath} from "node:url";
-import {loadProject, type Handler} from "./project";
+import {loadProject} from "./project";
 import distribution from "./bun.json";
 import {createContext as createSdkContext, type NyraContext, type StrategyStore, type StoredValue} from "./sdk";
 
-const protocolVersion = 7;
+const protocolVersion = 8;
 const args = process.argv.slice(2);
 type Project = Awaited<ReturnType<typeof loadProject>>;
 let project: Project;
@@ -16,7 +16,6 @@ let fatalExiting = false;
 
 interface RunSession {
     runId: string;
-    acceptingCalls: boolean;
     nextRequestId: number;
 }
 
@@ -64,18 +63,7 @@ function fatal(error: unknown): never {
     if (fatalExiting) exit(1);
     fatalExiting = true;
     try {
-        const session = activeRun;
-        if (session) {
-            session.acceptingCalls = false;
-            writeMessage({
-                version: protocolVersion,
-                runId: session.runId,
-                event: "failed",
-                error: errorText(error),
-            });
-        } else {
-            console.error(errorText(error));
-        }
+        console.error(errorText(error));
     } finally {
         exit(1);
     }
@@ -100,7 +88,7 @@ function captureSourceLine(): number {
 
 function createStorage(strategyId: string): StrategyStore {
     function request(kind: string, key?: string, value?: StoredValue) {
-        if (kind !== "open" && kind !== "flush" && (typeof key !== "string" || !key)) {
+        if (kind !== "flush" && (typeof key !== "string" || !key)) {
             throw new Error("Expected a non-empty storage key");
         }
         if (kind === "set" && value === undefined) throw new Error("Cannot store undefined");
@@ -112,7 +100,6 @@ function createStorage(strategyId: string): StrategyStore {
         if (!result.ok) throw new Error(result.error);
         return result.value;
     }
-    request("open");
     return Object.freeze({
         get: (key: string) => request("get", key),
         set: (key: string, value: StoredValue) => request("set", key, value),
@@ -125,21 +112,24 @@ function receive(): any {
     while (true) {
         const message = JSON.parse(readLine());
         if (message?.version !== protocolVersion) throw new Error("Unexpected protocol version");
-        if (message.event !== "dispatch") return message;
-        const listener = project.listeners[message.index];
-        if (!listener) throw new Error(`Unknown strategy index: ${message.index}`);
-        const reply = {version: protocolVersion, event: "handled", index: message.index};
+        if (message.event !== "invoke") return message;
+        const {index, callback, invocationId, payload, runId} = message;
+        const reply = {version: protocolVersion, event: "returned", invocationId};
+        const parent = activeRun;
+        activeRun = callback === "execute" ? {runId, nextRequestId: 1} : undefined;
         try {
-            listener.notify(message.signal);
-            writeMessage({...reply, tipText: listener.tipText()});
+            const value = project.invoke(index, callback, payload, activeRun && createContext(activeRun));
+            writeMessage({...reply, value});
         } catch (error) {
             writeMessage({...reply, error: errorText(error)});
+        } finally {
+            activeRun = parent;
         }
     }
 }
 
 function callHost(session: RunSession, method: string, args: unknown[]): void {
-    if (activeRun !== session || !session.acceptingCalls || fatalExiting) {
+    if (activeRun !== session || fatalExiting) {
         throw new Error("SDK calls are not allowed after the macro entry returns");
     }
     const id = session.nextRequestId;
@@ -178,92 +168,28 @@ function createContext(session: RunSession): NyraContext {
     });
 }
 
-function executeMacro(handler: Handler, runId: string): void {
-    const session: RunSession = {
-        runId,
-        acceptingCalls: true,
-        nextRequestId: 1,
-    };
-    activeRun = session;
-    let failure: unknown;
-    let tipText: string | undefined;
-    let skipped = false;
-    try {
-        skipped = handler.notify?.({kind: "selected", runId}) === false;
-        if (!skipped) {
-            const result = handler.execute(createContext(session));
-            if (result && typeof (result as PromiseLike<unknown>).then === "function") {
-                throw new Error("Macro entry must not return a Promise; use synchronous SDK calls");
-            }
-        }
-    } catch (error) {
-        failure = error ?? "Macro failed";
-    } finally {
-        session.acceptingCalls = false;
-    }
-
-    try {
-        if (!skipped) {
-            handler.notify?.(failure === undefined
-                ? {kind: "completed", runId}
-                : {kind: "failed", runId, error: errorText(failure)});
-        }
-        tipText = handler.tipText?.();
-    } catch (error) {
-        failure ??= error ?? "Failed to compute tipText";
-    }
-    writeMessage({
-        version: protocolVersion,
-        runId,
-        event: failure === undefined ? (skipped ? "skipped" : "completed") : "failed",
-        tipText,
-        ...(failure === undefined ? {} : {error: errorText(failure)}),
-    });
-    activeRun = undefined;
-}
-
-async function runRunner([entry, script]: string[]): Promise<void> {
+async function runRunner([entry, script]: string[], pause: boolean): Promise<void> {
     try {
         if (Bun.version !== distribution.version) {
             throw new Error(`Expected bundled Bun ${distribution.version}, got ${Bun.version}`);
         }
-        project = await loadProject(entry, script, createStorage);
+        project = await loadProject(entry, script, createStorage, pause);
     } catch (error) {
         writeMessage({version: protocolVersion, event: "startupFailed", error: errorText(error)});
         exit(1);
     }
     writeMessage({
-        version: protocolVersion, event: "ready", jobs: project.jobs,
-        timeoutMs: project.timeoutMs, subscriptions: project.subscriptions,
+        version: protocolVersion, event: "registered", strategies: project.strategies,
+        timeoutMs: project.timeoutMs,
     });
-    while (true) {
-        const message = receive();
-        if (message.event === "shutdown") {
-            for (const listener of project.listeners) {
-                try {
-                    listener.stop();
-                } catch (error) {
-                    console.error(errorText(error));
-                }
-            }
-            writeMessage({version: protocolVersion, event: "stopped"});
-            return;
-        }
-        if (message.event !== "run" || Object.keys(message).some((key) => ![
-                "version", "event", "runId", "strategyId",
-            ].includes(key)) || typeof message.runId !== "string" ||
-            typeof message.strategyId !== "string") {
-            throw new Error("Invalid run command");
-        }
-        const handler = project.handlers.get(message.strategyId);
-        if (!handler) throw new Error(`Unknown strategy: ${message.strategyId}`);
-        executeMacro(handler, message.runId);
-    }
+    if (receive().event !== "shutdown") throw new Error("Unexpected host command");
+    writeMessage({version: protocolVersion, event: "stopped"});
 }
 
 try {
-    if (readLine() !== "start") throw new Error("Invalid host handshake");
-    await runRunner(args);
+    const handshake = readLine();
+    if (handshake !== "start" && handshake !== "start-brk") throw new Error("Invalid host handshake");
+    await runRunner(args, handshake === "start-brk");
 } catch (error) {
     fatal(error);
 }

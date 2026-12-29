@@ -5,6 +5,7 @@ mod perception;
 mod reaction;
 mod sensation;
 mod settings_default_values;
+mod strategy;
 
 use std::{
     env,
@@ -13,8 +14,8 @@ use std::{
 };
 
 use crate::controller::ControllerPlugin;
-use crate::job::{Job, JobConfig, Jobs, is_valid_tip_color};
-use crate::reaction::{GlobalHotkeys, ReactionPlugin, ReactionRunner, RunState};
+use crate::job::{JobConfig, Jobs};
+use crate::reaction::{DebugOptions, GlobalHotkeys, ReactionPlugin, ReactionRunner, RunState};
 use crate::sensation::SensoryPlugin;
 use bevy::{
     prelude::*,
@@ -34,7 +35,7 @@ fn main() -> ExitCode {
         .any(|arg| arg == "--help" || arg == "-h")
     {
         println!(
-            "Usage:\n  nyra.exe [project.ts | project.mts] [--run-strategy id | --run-script script.ts] [--watch-seconds N]\n  nyra.exe --perception-record template.png [--window-title title-or-app.exe | --process-name app.exe | --screen]\n  nyra.exe --perception-text [--window-title title-or-app.exe | --screen]\n\nLoads nyra.ts from the working directory by default. Only open trusted projects. --watch-seconds prints changes without an overlay, optionally after running a strategy. Script and template paths are relative to the project directory. Window selectors match executable filenames first, then window titles; --process-name is an alias for --window-title. Perception recording selects a region on the primary monitor, saves a PNG and prints condition parameters to paste into a script; --screen records absolute screen coordinates. --perception-text previews local OCR and prints a TypeScript observation without saving an image."
+            "Usage:\n  nyra.exe [project.ts | project.mts] [--run-strategy id | --run-script script.ts] [--watch-seconds N] [--trace] [--inspect | --inspect-brk]\n  nyra.exe --perception-record template.png [--window-title title-or-app.exe | --process-name app.exe | --screen]\n  nyra.exe --perception-text [--window-title title-or-app.exe | --screen]\n\nLoads nyra.ts from the working directory by default. Only open trusted projects. --trace logs strategy scheduling. --inspect and --inspect-brk enable local Bun debugging and simulate SDK actions without persisting storage. --watch-seconds prints changes without an overlay, optionally after running a strategy. Script and template paths are relative to the project directory. Window selectors match executable filenames first, then window titles; --process-name is an alias for --window-title. Perception recording selects a region on the primary monitor, saves a PNG and prints condition parameters to paste into a script; --screen records absolute screen coordinates. --perception-text previews local OCR and prints a TypeScript observation without saving an image."
         );
         return ExitCode::SUCCESS;
     }
@@ -85,8 +86,18 @@ fn launch() -> Result<(), String> {
     let mut script = None;
     let mut strategy = None;
     let mut watch = None;
+    let mut debug = DebugOptions::default();
     while let Some(arg) = args.next() {
-        if arg == "--watch-seconds" && watch.is_none() {
+        if arg == "--trace" {
+            debug.trace = true;
+        } else if (arg == "--inspect" || arg == "--inspect-brk") && debug.inspector.is_none() {
+            debug.inspector = Some(if arg == "--inspect-brk" {
+                "--inspect-brk"
+            } else {
+                "--inspect"
+            });
+            debug.trace = true;
+        } else if arg == "--watch-seconds" && watch.is_none() {
             let seconds = args
                 .next()
                 .and_then(|value| value.to_str()?.parse::<u64>().ok())
@@ -129,20 +140,12 @@ fn launch() -> Result<(), String> {
         return Err("--watch-seconds requires a strategy project".into());
     }
     let interactive = !standalone && (strategy.is_none() || watch.is_some());
-    let (mut runner, jobs) = ReactionRunner::new(&entry, script, impressions.clone(), interactive)?;
+    let (mut runner, jobs) =
+        ReactionRunner::new(&entry, script, impressions.clone(), interactive, debug)?;
     if standalone {
         return run_once(&mut runner, "standalone");
     }
-    validate_strategies(&jobs)?;
     if let Some(id) = strategy {
-        if !jobs.jobs.iter().any(|job| {
-            job.tip()
-                .reaction
-                .as_ref()
-                .is_some_and(|reaction| reaction.id == id)
-        }) {
-            return Err(format!("No executable reaction for strategy '{id}'"));
-        }
         run_once(&mut runner, &id)?;
         if watch.is_none() {
             return runner.shutdown();
@@ -256,42 +259,6 @@ fn configure_render_environment() {
             env::set_var("WGPU_DX12_PRESENTATION_SYSTEM", "visual");
         }
     }
-}
-
-fn validate_strategies(config: &Jobs) -> Result<(), String> {
-    if config.jobs.is_empty() {
-        return Err("The project must define at least one strategy".into());
-    }
-
-    for (index, job) in config.jobs.iter().enumerate() {
-        let name = format!("strategies[{index}]");
-        let tip = job.tip();
-        if tip.text.trim().is_empty() {
-            return Err(format!("{name}.tipText cannot be empty"));
-        }
-        match job {
-            Job::Interval {
-                interval,
-                show_time,
-                ..
-            } => {
-                if *interval == 0 {
-                    return Err(format!("{name}.trigger.seconds must be greater than 0"));
-                }
-                if show_time.is_some_and(|show_time| show_time == 0) {
-                    return Err(format!("{name}.trigger.showTime must be greater than 0"));
-                }
-            }
-            Job::Initiative { .. } => {}
-        }
-        if let Some(color) = tip.color.as_deref()
-            && !is_valid_tip_color(color)
-        {
-            return Err(format!("{name}.color must use format like #RRGGBB"));
-        }
-    }
-
-    Ok(())
 }
 
 fn run(

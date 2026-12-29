@@ -11,10 +11,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::controller::events::{EventSource, Subscription, Updates};
-use crate::job::{Job, Jobs};
+use crate::controller::events::{EventSource, Signal, Updates};
+use crate::job::Jobs;
+use crate::strategy::{Declaration, Hook, Registry};
 use bevy::prelude::Resource;
 use serde::Deserialize;
+use serde_json::{Value, json};
 
 use super::{
     MAX_LINE_BYTES, MAX_OUTPUT_BYTES, POLL_INTERVAL, PROTOCOL_VERSION, RunState, RunStatus,
@@ -23,7 +25,15 @@ use super::{
     respond, storage, validate_sdk_instruction,
 };
 
+mod host;
+
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Default, Clone, Copy)]
+pub struct DebugOptions {
+    pub trace: bool,
+    pub inspector: Option<&'static str>,
+}
 
 enum WorkerCommand {
     Run { run_id: String, strategy_id: String },
@@ -45,16 +55,16 @@ enum WorkerEvent {
     deny_unknown_fields
 )]
 enum RunnerMessage {
-    Ready {
+    Registered {
         version: u32,
-        jobs: Vec<Job>,
-        timeout_ms: u64,
-        subscriptions: Vec<Subscription>,
+        strategies: Vec<Declaration>,
+        timeout_ms: Option<u64>,
     },
-    Handled {
+    Returned {
         version: u32,
-        index: usize,
-        tip_text: Option<String>,
+        invocation_id: u64,
+        #[serde(default)]
+        value: Value,
         error: Option<String>,
     },
     Stopped {
@@ -69,22 +79,6 @@ enum RunnerMessage {
         version: u32,
         error: String,
     },
-    Completed {
-        version: u32,
-        run_id: String,
-        tip_text: Option<String>,
-    },
-    Skipped {
-        version: u32,
-        run_id: String,
-        tip_text: Option<String>,
-    },
-    Failed {
-        version: u32,
-        run_id: String,
-        tip_text: Option<String>,
-        error: String,
-    },
     Call {
         version: u32,
         run_id: String,
@@ -95,10 +89,9 @@ enum RunnerMessage {
 
 struct ActiveRun {
     run_id: String,
-    strategy_id: String,
     started_at: Instant,
     next_request_id: u64,
-    _slot: ScriptSlot,
+    _slot: Option<ScriptSlot>,
 }
 
 struct ManagedProcess {
@@ -132,6 +125,7 @@ impl ReactionRunner {
         script: Option<PathBuf>,
         impressions: crate::perception::ImpressionStore,
         interactive: bool,
+        debug: DebugOptions,
     ) -> Result<(Self, Jobs), String> {
         let executable = std::env::current_exe()
             .map_err(|error| format!("Unable to locate Nyra installation directory: {error}"))?;
@@ -184,6 +178,7 @@ impl ReactionRunner {
                     &worker_status,
                     &worker_cancelled,
                     interactive,
+                    debug,
                     worker_updates,
                     &impressions,
                     &startup_tx,
@@ -197,7 +192,14 @@ impl ReactionRunner {
                 format!("Unable to start resident script management thread: {error}")
             })?;
 
-        match startup_rx.recv_timeout(STARTUP_TIMEOUT) {
+        let registration = if debug.inspector.is_some() {
+            startup_rx
+                .recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        } else {
+            startup_rx.recv_timeout(STARTUP_TIMEOUT)
+        };
+        match registration {
             Ok(Ok(jobs)) => Ok((
                 Self {
                     updates,
@@ -214,7 +216,7 @@ impl ReactionRunner {
                 Err(error)
             }
             Err(_) => {
-                let _ = event_tx.try_send(WorkerEvent::Command(WorkerCommand::Shutdown));
+                let _ = event_tx.send(WorkerEvent::Command(WorkerCommand::Shutdown));
                 let _ = worker.join();
                 Err("Waiting for resident Bun initialization timed out".into())
             }
@@ -323,6 +325,7 @@ fn run_worker(
     status: &Mutex<RunStatus>,
     cancelled: &Arc<AtomicBool>,
     interactive: bool,
+    debug: DebugOptions,
     updates: Arc<Mutex<Updates>>,
     impressions: &crate::perception::ImpressionStore,
     startup: &mpsc::SyncSender<Result<Jobs, String>>,
@@ -330,6 +333,12 @@ fn run_worker(
     let mut bun_config = std::ffi::OsString::from("--config=");
     bun_config.push(runtime_dir.join("bunfig.toml"));
     let mut command = Command::new(runtime_dir.join("bun.exe"));
+    if let Some(flag) = debug.inspector {
+        eprintln!(
+            "[Debug] Local Bun inspector enabled. SDK actions are simulated and storage changes are discarded."
+        );
+        command.arg(format!("{flag}=127.0.0.1:6499"));
+    }
     command
         .arg("--no-install")
         .arg("--no-env-file")
@@ -387,312 +396,29 @@ fn run_worker(
         .spawn(move || read_output(stderr, true, event_tx))
         .map_err(|error| format!("Unable to read Bun stderr: {error}"))?;
 
+    let handshake = if debug.inspector == Some("--inspect-brk") {
+        "start-brk\n"
+    } else {
+        "start\n"
+    };
     input_tx
         .as_ref()
         .unwrap()
-        .try_send(b"start\n".to_vec())
+        .try_send(handshake.as_bytes().to_vec())
         .map_err(|error| format!("Unable to initialize Bun channel: {error}"))?;
 
-    let mut storage = storage::Storage::default();
-    let mut active = None::<ActiveRun>;
-    let mut ready = false;
-    let mut source = EventSource::default();
-    let mut dispatch = None::<(usize, Instant)>;
-    let mut pending_run = None;
-    let mut shutdown = None::<Instant>;
-    let mut stopping = false;
-    let actions = NativeActions::new(cwd, cancelled, impressions)?;
-    let mut waiting = None::<u64>;
-    let mut indices = std::collections::HashMap::new();
-    let mut timeout = Duration::ZERO;
-    let mut output_bytes = 0usize;
-    let mut open_output_streams = 2usize;
-    let loop_result = loop {
-        if let Some(run) = &active {
-            let execution = SdkExecution {
-                cancelled,
-                started_at: run.started_at,
-                timeout,
-                base_dir: cwd,
-                impressions,
-            };
-            if let Err(error) = execution.check() {
-                break Err(error);
-            }
-        }
-        if shutdown.is_some_and(|start| start.elapsed() > Duration::from_secs(2)) {
-            break Err("Strategy shutdown timed out".into());
-        }
-        if let Some((index, started)) = dispatch {
-            if started.elapsed() >= timeout {
-                break Err(format!("Strategy {index} event handler timed out"));
-            }
-        } else if ready && !stopping {
-            if shutdown.is_some() {
-                send_json(
-                    &input_tx,
-                    serde_json::json!({"version": PROTOCOL_VERSION, "event": "shutdown"}),
-                )?;
-                stopping = true;
-            } else {
-                if let Some(request_id) = waiting {
-                    match actions.results.try_recv() {
-                        Ok(result) => {
-                            let run = active.as_ref().ok_or("Missing SDK execution")?;
-                            respond(&input_tx, &run.run_id, request_id, result)?;
-                            waiting = None;
-                        }
-                        Err(mpsc::TryRecvError::Disconnected) => {
-                            break Err("SDK worker exited".into());
-                        }
-                        Err(mpsc::TryRecvError::Empty) => {}
-                    }
-                }
-                if pending_run.is_none()
-                    && (active.is_none() || waiting.is_some())
-                    && let Some((index, signal)) = source.next(&updates)
-                {
-                    send_json(
-                        &input_tx,
-                        serde_json::json!({
-                            "version": PROTOCOL_VERSION, "event": "dispatch", "index": index, "signal": signal,
-                        }),
-                    )?;
-                    dispatch = Some((index, Instant::now()));
-                }
-            }
-        }
-        let incoming = if dispatch.is_none() && !stopping && pending_run.is_some() {
-            Ok(WorkerEvent::Command(pending_run.take().unwrap()))
-        } else {
-            event_rx.recv_timeout(POLL_INTERVAL)
-        };
-        match incoming {
-            Ok(WorkerEvent::Command(WorkerCommand::Shutdown)) => {
-                if !ready || active.is_some() {
-                    break Ok(());
-                }
-                shutdown = Some(Instant::now());
-            }
-            Ok(WorkerEvent::Command(command @ WorkerCommand::Run { .. })) if dispatch.is_some() => {
-                pending_run = Some(command);
-            }
-            Ok(WorkerEvent::Command(WorkerCommand::Run {
-                run_id,
-                strategy_id,
-            })) => {
-                if !ready || active.is_some() {
-                    status.lock().unwrap().state = RunState::Failed(
-                        "Resident Bun is not ready or a script is already running".into(),
-                    );
-                    continue;
-                }
-                let slot = match ScriptSlot::acquire() {
-                    Ok(slot) => slot,
-                    Err(error) => {
-                        status.lock().unwrap().state = RunState::Failed(error);
-                        continue;
-                    }
-                };
-                let command = serde_json::json!({
-                    "version": PROTOCOL_VERSION,
-                    "event": "run",
-                    "runId": &run_id,
-                    "strategyId": &strategy_id,
-                });
-                send_json(&input_tx, command)?;
-                output_bytes = 0;
-                active = Some(ActiveRun {
-                    run_id,
-                    strategy_id,
-                    started_at: Instant::now(),
-                    next_request_id: 1,
-                    _slot: slot,
-                });
-            }
-            Ok(WorkerEvent::Error(error)) => break Err(error),
-            Ok(WorkerEvent::Closed) => {
-                open_output_streams = open_output_streams.saturating_sub(1);
-                if open_output_streams == 0 {
-                    break Err("Resident Bun output channel has been disconnected".into());
-                }
-            }
-            Ok(WorkerEvent::Line { diagnostic, text }) => {
-                output_bytes += text.len();
-                if output_bytes > MAX_OUTPUT_BYTES {
-                    break Err("Script cumulative output exceeds 1 MiB".into());
-                }
-                if diagnostic {
-                    let run_id = active.as_ref().map_or("runner", |run| run.run_id.as_str());
-                    eprint!("[Reaction {run_id}] {text}");
-                    continue;
-                }
-                let message: RunnerMessage = serde_json::from_str(&text)
-                    .map_err(|error| format!("Script stdout protocol error: {error}"))?;
-                match message {
-                    RunnerMessage::Ready {
-                        version: PROTOCOL_VERSION,
-                        jobs,
-                        timeout_ms,
-                        subscriptions,
-                    } if !ready => {
-                        if interactive {
-                            source = EventSource::start(
-                                &jobs,
-                                subscriptions,
-                                cwd,
-                                impressions,
-                                updates.clone(),
-                            )?;
-                            for (index, job) in jobs.iter().enumerate() {
-                                if let Some(reaction) = &job.tip().reaction {
-                                    indices.insert(reaction.id.clone(), index);
-                                }
-                            }
-                        }
-                        if timeout_ms == 0 {
-                            break Err("timeoutMs must be positive".into());
-                        }
-                        timeout = Duration::from_millis(timeout_ms);
-                        ready = true;
-                        startup
-                            .send(Ok(Jobs { jobs }))
-                            .map_err(|_| "Nyra startup process was interrupted".to_string())?;
-                    }
-                    RunnerMessage::Stopped {
-                        version: PROTOCOL_VERSION,
-                    } if stopping => break Ok(()),
-                    RunnerMessage::Handled {
-                        version: PROTOCOL_VERSION,
-                        index,
-                        tip_text,
-                        error,
-                    } => {
-                        if dispatch.take().map(|(id, _)| id) != Some(index) {
-                            break Err("Unexpected strategy event receipt".into());
-                        }
-                        if let Some(error) = error {
-                            eprintln!("[Strategy {index}] {error}");
-                        } else if let Some(text) = tip_text {
-                            updates.lock().unwrap().tip_text.insert(index, text);
-                        }
-                        if active.is_none() {
-                            output_bytes = 0;
-                        }
-                    }
-                    RunnerMessage::Storage {
-                        version: PROTOCOL_VERSION,
-                        strategy_id,
-                        operation,
-                    } => {
-                        let result = storage.access(cwd, &strategy_id, operation);
-                        let mut reply = serde_json::json!({
-                            "version": PROTOCOL_VERSION,
-                            "event": "storageResult",
-                            "ok": result.is_ok(),
-                        });
-                        match result {
-                            Ok(Some(data)) => reply["value"] = data,
-                            Ok(None) => {}
-                            Err(error) => reply["error"] = error.into(),
-                        }
-                        send_json(&input_tx, reply)?;
-                    }
-                    RunnerMessage::StartupFailed {
-                        version: PROTOCOL_VERSION,
-                        error,
-                    } if !ready => {
-                        break Err(format!("Resident Bun failed to load script: {error}"));
-                    }
-                    RunnerMessage::Call {
-                        version: PROTOCOL_VERSION,
-                        run_id,
-                        request_id,
-                        instruction,
-                    } => {
-                        let run = active
-                            .as_mut()
-                            .ok_or("Idle resident Bun sent an SDK call")?;
-                        if run.run_id != run_id
-                            || request_id != run.next_request_id
-                            || request_id > 9_007_199_254_740_991
-                        {
-                            break Err("SDK call run ID or request ID does not match".into());
-                        }
-                        run.next_request_id += 1;
-                        if waiting.is_some() || dispatch.is_some() {
-                            break Err("Overlapping SDK calls".into());
-                        }
-                        actions.send(NativeCall {
-                            run_id,
-                            instruction,
-                            timeout,
-                            started_at: run.started_at,
-                        })?;
-                        waiting = Some(request_id);
-                    }
-                    message @ (RunnerMessage::Completed {
-                        version: PROTOCOL_VERSION,
-                        ..
-                    }
-                    | RunnerMessage::Skipped {
-                        version: PROTOCOL_VERSION,
-                        ..
-                    }
-                    | RunnerMessage::Failed {
-                        version: PROTOCOL_VERSION,
-                        ..
-                    }) => {
-                        let (run_id, tip_text, outcome) = match message {
-                            RunnerMessage::Completed {
-                                run_id, tip_text, ..
-                            } => (run_id, tip_text, RunState::Completed),
-                            RunnerMessage::Skipped {
-                                run_id, tip_text, ..
-                            } => (run_id, tip_text, RunState::Skipped),
-                            RunnerMessage::Failed {
-                                run_id,
-                                tip_text,
-                                error,
-                                ..
-                            } => {
-                                eprintln!("[Reaction {run_id}] {error}");
-                                (run_id, tip_text, RunState::ScriptFailed(error))
-                            }
-                            _ => unreachable!(),
-                        };
-                        let run = active.take().ok_or("Idle Bun reported macro completion")?;
-                        if run.run_id != run_id || waiting.is_some() || dispatch.is_some() {
-                            break Err("Invalid macro completion".into());
-                        }
-                        let mut status = status.lock().unwrap();
-                        if let Some(index) = indices.get(&run.strategy_id) {
-                            if let Some(text) = tip_text {
-                                updates.lock().unwrap().tip_text.insert(*index, text);
-                            }
-                        } else {
-                            status.tip_text = tip_text.map(|text| (run.strategy_id, text));
-                        }
-                        status.state = outcome;
-                        output_bytes = 0;
-                    }
-                    _ => {
-                        break Err(
-                            "Resident Bun lifecycle message does not match or is duplicated".into(),
-                        );
-                    }
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                break Err("Resident Bun management channel has been disconnected".into());
-            }
-        }
-    };
-
-    if active.is_some() {
-        status.lock().unwrap().state = RunState::CleaningUp;
+    let loop_result = host::Host {
+        input: &input_tx,
+        events: &event_rx,
+        status,
+        cancelled,
+        cwd,
+        impressions,
+        updates,
+        debug,
     }
+    .run(script.is_some(), interactive, startup);
+
     drop(event_rx);
     drop(input_tx.take());
     let kill_result = match process.child.try_wait() {
@@ -704,9 +430,6 @@ fn run_worker(
     let input_result = input_writer.join();
     let stdout_result = stdout_reader.join();
     let stderr_result = stderr_reader.join();
-    if ready {
-        storage.flush()?;
-    }
     if let Err(error) = wait_result {
         return Err(format!(
             "Failed to reclaim Bun: {error}; kill result: {kill_result:?}; loop result: {loop_result:?}"

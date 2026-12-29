@@ -6,7 +6,7 @@ pub(crate) mod sdk_types;
 mod storage;
 
 pub(crate) use global_hotkey::GlobalHotkeys;
-pub use runner::ReactionRunner;
+pub use runner::{DebugOptions, ReactionRunner};
 use sdk_types::{ActionStep, AfterAction, InputAction, ScreenPoint, UiCondition};
 
 use crate::{
@@ -27,7 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const PROTOCOL_VERSION: u32 = 7;
+const PROTOCOL_VERSION: u32 = 8;
 const MAX_LINE_BYTES: usize = 16 * 1024;
 const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(10);

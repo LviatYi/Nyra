@@ -44,22 +44,18 @@ export interface StrategyState {
 
 export type StrategyContext = NyraContext & StrategyState;
 
-export interface StrategySetup extends StrategyState {
-    every(periodMs: number): void;
+export type Observation = UiCondition | TextObservation;
 
-    observe(name: string, condition: UiCondition | TextObservation): void;
+export function text(options: Omit<TextObservation, "kind">): TextObservation {
+    return {...options, kind: "text"};
 }
 
 export type ObservationStatus = "matched" | "notMatched" | "unknown" | "error";
 
-export type StrategyEvent =
-    | { kind: "timer"; elapsedMs: number }
+export type ObservationEvent =
     | { kind: "condition"; name: string; status: ObservationStatus; previous: boolean | null; capturedAt: number }
     | { kind: "text"; name: string; capturedAt: number; status: "read"; text: string }
-    | { kind: "text"; name: string; capturedAt: number; status: "empty" | "unknown" | "error"; text: null }
-    | { kind: "selected"; runId: string }
-    | { kind: "completed"; runId: string }
-    | { kind: "failed"; runId: string; error: string };
+    | { kind: "text"; name: string; capturedAt: number; status: "empty" | "unknown" | "error"; text: null };
 
 interface Interval {
     kind: "interval";
@@ -72,10 +68,16 @@ export interface Strategy {
     trigger: Interval | UiCondition;
     tipText: string | ((state: StrategyState) => string);
 
-    onStart?(ctx: StrategySetup): void;
+    observations?: Readonly<Record<string, Observation>>;
+    timerMs?: number;
+    tipRefreshMs?: number;
 
-    onEvent?(ctx: StrategyState, event: StrategyEvent): void | false;
-
+    onStart?(ctx: StrategyState): void;
+    onObservation?(ctx: StrategyState, event: ObservationEvent): void;
+    onTimer?(ctx: StrategyState, event: {elapsedMs: number}): void;
+    onSelected?(ctx: StrategyState, event: {runId: string}): void | false;
+    onCompleted?(ctx: StrategyState, event: {runId: string}): void;
+    onFailed?(ctx: StrategyState, event: {runId: string; error: string}): void;
     onStop?(ctx: StrategyState): void;
 
     color?: string;

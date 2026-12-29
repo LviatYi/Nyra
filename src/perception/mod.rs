@@ -527,7 +527,7 @@ pub fn record_condition(
         let text = text::preview(template, region.width, region.height)?;
         println!("[Perception] OCR: {text:?}");
         println!(
-            "ctx.observe(\"countdown\", {{\n    kind: \"text\",\n    target: {target_source},\n    region: {{x: {position_x}, y: {position_y}, width: {}, height: {}}},\n    pollIntervalMs: {DEFAULT_POLL_INTERVAL_MS},\n}});",
+            "countdown: {{\n    kind: \"text\",\n    target: {target_source},\n    region: {{x: {position_x}, y: {position_y}, width: {}, height: {}}},\n    pollIntervalMs: {DEFAULT_POLL_INTERVAL_MS},\n}},",
             region.width, region.height
         );
         return Ok(());

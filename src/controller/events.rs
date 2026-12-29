@@ -2,6 +2,7 @@ use crate::{
     job::Job,
     perception::{ImageCondition, ImpressionStore, TextReader, types::TextObservation},
     reaction::sdk_types::UiCondition,
+    strategy::{Hook, Registry},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -13,22 +14,8 @@ use std::{
 };
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Subscription {
-    index: usize,
-    timer_ms: Option<u64>,
-    observations: Vec<Observation>,
-}
-
-#[derive(Deserialize)]
-struct Observation {
-    name: String,
-    condition: ObservationCondition,
-}
-
-#[derive(Deserialize)]
 #[serde(untagged)]
-enum ObservationCondition {
+pub(crate) enum ObservationCondition {
     Ui(UiCondition),
     Text(TextObservation),
 }
@@ -58,6 +45,7 @@ pub(crate) enum Status {
     rename_all_fields = "camelCase"
 )]
 pub(crate) enum Signal {
+    Refresh,
     Timer {
         elapsed_ms: u64,
     },
@@ -233,6 +221,7 @@ impl Watch {
 }
 
 struct Timer {
+    refresh: bool,
     index: usize,
     period: Duration,
     due: Instant,
@@ -248,49 +237,44 @@ pub(crate) struct EventSource {
 impl EventSource {
     pub(crate) fn start(
         jobs: &[Job],
-        subscriptions: Vec<Subscription>,
+        registry: &Registry,
         base: &Path,
         impressions: &ImpressionStore,
         updates: Arc<Mutex<Updates>>,
     ) -> Result<Self, String> {
         let mut source = Self::default();
         let mut watches = Vec::new();
-        let mut listeners = BTreeSet::new();
-        for sub in subscriptions {
-            if sub.index >= jobs.len() || !listeners.insert(sub.index) {
-                return Err("Invalid strategy subscription".into());
-            }
-            if let Some(ms) = sub.timer_ms {
-                if ms < 10 {
-                    return Err("Timer period must be at least 10 ms".into());
+        for (index, job) in jobs.iter().enumerate() {
+            let strategy = &registry.entries[index];
+            for (refresh, ms) in [(false, strategy.timer_ms), (true, strategy.tip_refresh_ms)] {
+                if let Some(ms) = ms {
+                    let period = Duration::from_millis(ms);
+                    let due = Instant::now()
+                        .checked_add(period)
+                        .ok_or("Timer period is too large")?;
+                    source.timers.push(Timer {
+                        index,
+                        refresh,
+                        period,
+                        due,
+                    });
                 }
-                let period = Duration::from_millis(ms);
-                let due = Instant::now()
-                    .checked_add(period)
-                    .ok_or("Timer period is too large")?;
-                source.timers.push(Timer {
-                    index: sub.index,
-                    period,
-                    due,
-                });
             }
-            for item in sub.observations {
+            for (name, condition) in &strategy.observations {
                 watches.push(Watch::prepare(
-                    sub.index,
-                    item.name,
+                    index,
+                    name.clone(),
                     true,
-                    &item.condition,
+                    condition,
                     base,
                     impressions,
                 )?);
             }
-        }
-        for (index, job) in jobs.iter().enumerate() {
             if let Job::Initiative { condition, .. } = job {
                 watches.push(Watch::prepare(
                     index,
                     "trigger".into(),
-                    listeners.contains(&index),
+                    strategy.has(Hook::OnObservation),
                     &ObservationCondition::Ui(condition.clone()),
                     base,
                     impressions,
@@ -336,15 +320,24 @@ impl EventSource {
         for timer in &mut self.timers {
             if now < timer.due
                 || updates.pending.iter().any(|(index, signal)| {
-                    *index == timer.index && matches!(signal, Signal::Timer { .. })
+                    *index == timer.index
+                        && match signal {
+                            Signal::Timer { .. } => !timer.refresh,
+                            Signal::Refresh => timer.refresh,
+                            _ => false,
+                        }
                 })
             {
                 continue;
             }
             let elapsed = timer.period + now.duration_since(timer.due);
             timer.due = now + timer.period;
-            let signal = Signal::Timer {
-                elapsed_ms: elapsed.as_millis() as u64,
+            let signal = if timer.refresh {
+                Signal::Refresh
+            } else {
+                Signal::Timer {
+                    elapsed_ms: elapsed.as_millis() as u64,
+                }
             };
             updates.pending.push_back((timer.index, signal));
         }

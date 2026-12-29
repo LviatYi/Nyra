@@ -1,27 +1,18 @@
 use bevy::prelude::Resource;
 use global_hotkey::hotkey::HotKey;
-use serde::{Deserialize, Deserializer, de};
 
 /// Seconds.
 pub type JobTick = u64;
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 pub struct Tip {
     pub text: String,
     pub color: Option<String>,
-    #[serde(default)]
     pub icon: Option<String>,
     pub reaction: Option<TipReaction>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(
-    tag = "type",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
+#[derive(Debug)]
 pub enum Job {
     Interval {
         tip: Tip,
@@ -49,19 +40,13 @@ impl Job {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug)]
 pub struct TipReaction {
-    #[serde(deserialize_with = "deserialize_hotkey")]
     pub hotkey: HotKey,
     pub id: String,
 }
 
-fn deserialize_hotkey<'de, D>(deserializer: D) -> Result<HotKey, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = String::deserialize(deserializer)?;
+pub(crate) fn parse_hotkey(value: &str) -> Result<HotKey, String> {
     let normalized = value
         .split('+')
         .map(str::trim)
@@ -74,7 +59,7 @@ where
         })
         .collect::<Vec<_>>()
         .join("+");
-    normalized.parse().map_err(de::Error::custom)
+    normalized.parse::<HotKey>().map_err(|e| e.to_string())
 }
 
 pub fn is_valid_tip_color(color: &str) -> bool {

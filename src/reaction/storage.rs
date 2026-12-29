@@ -11,7 +11,6 @@ use serde_json::Value;
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub(super) enum Operation {
-    Open,
     Get { key: String },
     Set { key: String, value: Value },
     Delete { key: String },
@@ -30,26 +29,20 @@ struct Store {
 }
 
 impl Storage {
+    pub fn open(&mut self, base: &Path, strategy: &str) -> Result<(), String> {
+        let directory = base
+            .join(".nyra")
+            .join(blake3::hash(strategy.as_bytes()).to_hex().as_str());
+        let store = Store::load(directory).map_err(|e| format!("Storage {strategy}: {e}"))?;
+        self.stores.insert(strategy.to_owned(), store);
+        Ok(())
+    }
+
     pub fn access(
         &mut self,
-        base: &Path,
         strategy: &str,
         operation: Operation,
     ) -> Result<Option<Value>, String> {
-        if strategy.trim().is_empty() {
-            return Err("Storage requires a strategy id".into());
-        }
-        if let Operation::Open = operation {
-            if self.stores.contains_key(strategy) {
-                return Err(format!("Storage {strategy} is already open"));
-            }
-            let directory = base
-                .join(".nyra")
-                .join(blake3::hash(strategy.as_bytes()).to_hex().as_str());
-            let store = Store::load(directory).map_err(|e| format!("Storage {strategy}: {e}"))?;
-            self.stores.insert(strategy.to_owned(), store);
-            return Ok(None);
-        }
         let store = self
             .stores
             .get_mut(strategy)
@@ -79,7 +72,6 @@ impl Storage {
             Operation::Flush => store
                 .flush()
                 .map_err(|e| format!("Storage {strategy}: {e}"))?,
-            Operation::Open => unreachable!(),
         }
         Ok(None)
     }
