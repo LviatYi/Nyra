@@ -1,3 +1,5 @@
+mod workflow;
+
 use super::state::{Command as Action, Editor, Field, Kind, Mode};
 use crate::{
     perception::types::{CaptureTarget, ImageCondition, ImageSearch, PositionUnit},
@@ -201,7 +203,12 @@ fn summary(action: &StepAction) -> (Kind, String) {
         StepAction::Wait {
             condition: UiCondition::Image(image),
         } => (Kind::Image, filename(&image.template).into()),
-        StepAction::Script { module, export } => (
+        StepAction::Set { variable, value } => (
+            Kind::Set,
+            format!("{variable} ← {}", workflow::describe(value)),
+        ),
+        StepAction::Branch { condition, .. } => (Kind::Branch, workflow::describe(condition)),
+        StepAction::Script { module, export, .. } => (
             Kind::Script,
             format!(
                 "{}   ·   {}",
@@ -290,9 +297,10 @@ fn list(p: &mut ChildSpawnerCommands, state: &Editor) {
                         15.,
                         if selected { MINT } else { BRIGHT },
                     );
-                    label(p, format!("{} 个步骤", s.steps.len()), 12., MUTED);
+                    label(p, format!("{} 个流程", s.flows.len() + 1), 12., MUTED);
                 });
             }
+            workflow::navigation(p, state);
         });
         button(p, "＋  添加策略", Action::Append, false);
     });
@@ -312,8 +320,49 @@ fn pane(state: &Editor, i: usize) -> impl Bundle {
     )
 }
 
-fn sequence(p: &mut ChildSpawnerCommands, state: &Editor) {
+fn main_settings(p: &mut ChildSpawnerCommands, state: &Editor) {
     let s = state.strategy();
+    let bg = if state.selected.is_none() {
+        ACTIVE
+    } else {
+        PANEL
+    };
+    p.spawn((
+        Node {
+            padding: UiRect::axes(px(16), px(12)),
+            flex_shrink: 0.,
+            border_radius: BorderRadius::all(px(9)),
+            overflow: Overflow::clip(),
+            ..column(6.)
+        },
+        Hit(Action::Settings, bg),
+        BackgroundColor(bg),
+    ))
+    .with_children(|p| {
+        p.spawn(line(24., 8.)).with_children(|p| {
+            label(
+                p,
+                short(s.name.as_deref().unwrap_or(&s.id), 15),
+                18.,
+                BRIGHT,
+            );
+            spacer(p);
+            label(p, "策略设置  ›", 13., MINT);
+        });
+        let key = match &s.trigger {
+            Some(Trigger::Schedule(Schedule::Hotkey { key })) => key.as_str(),
+            _ => s.hotkey.as_deref().unwrap_or("无快捷键"),
+        };
+        label(
+            p,
+            format!("{}    /    {key}", Mode::current(s).title()),
+            13.,
+            MUTED,
+        );
+    });
+}
+
+fn sequence(p: &mut ChildSpawnerCommands, state: &Editor) {
     p.spawn(Node {
         padding: UiRect::all(px(22)),
         flex_grow: 1.,
@@ -321,54 +370,22 @@ fn sequence(p: &mut ChildSpawnerCommands, state: &Editor) {
         ..column(14.)
     })
     .with_children(|p| {
-        let bg = if state.selected.is_none() {
-            ACTIVE
-        } else {
-            PANEL
-        };
-        p.spawn((
-            Node {
-                padding: UiRect::axes(px(16), px(12)),
-                flex_shrink: 0.,
-                border_radius: BorderRadius::all(px(9)),
-                overflow: Overflow::clip(),
-                ..column(6.)
-            },
-            Hit(Action::Settings, bg),
-            BackgroundColor(bg),
-        ))
-        .with_children(|p| {
-            p.spawn(line(24., 8.)).with_children(|p| {
-                label(
-                    p,
-                    short(s.name.as_deref().unwrap_or(&s.id), 15),
-                    18.,
-                    BRIGHT,
-                );
-                spacer(p);
-                label(p, "策略设置  ›", 13., MINT);
-            });
-            let key = match &s.trigger {
-                Some(Trigger::Schedule(Schedule::Hotkey { key })) => key.as_str(),
-                _ => s.hotkey.as_deref().unwrap_or("无快捷键"),
-            };
-            label(
-                p,
-                format!("{}    /    {key}", Mode::current(s).title()),
-                13.,
-                MUTED,
-            );
-        });
+        if workflow::center(p, state) {
+            return;
+        }
+        if state.nav.page == super::workflow::Page::Main && state.nav.branches.is_empty() {
+            main_settings(p, state);
+        }
         p.spawn(line(24., 8.)).with_children(|p| {
             label(p, "执行步骤", 16., BRIGHT);
             spacer(p);
             label(p, "拖动卡片排序", 12., MUTED);
         });
         p.spawn(pane(state, 1)).with_children(|p| {
-            if s.steps.is_empty() {
+            if state.steps().is_empty() {
                 label(p, "从下方选择第一步", 14., MUTED);
             }
-            for (i, step) in s.steps.iter().enumerate() {
+            for (i, step) in state.steps().iter().enumerate() {
                 let selected = state.selected == Some(i);
                 let (kind, detail) = summary(&step.action);
                 let bg = if selected { ACTIVE } else { PANEL };
@@ -410,6 +427,8 @@ fn sequence(p: &mut ChildSpawnerCommands, state: &Editor) {
         })
         .with_children(|p| {
             for k in [
+                Kind::Branch,
+                Kind::Set,
                 Kind::Image,
                 Kind::Script,
                 Kind::Delay,
@@ -599,7 +618,7 @@ fn inspector(p: &mut ChildSpawnerCommands, state: &Editor, preview: Option<Handl
         BackgroundColor(PANEL),
     ))
     .with_children(|p| {
-        let step = state.selected.map(|i| &state.strategy().steps[i]);
+        let step = state.selected.map(|i| &state.steps()[i]);
         if let Some(step) = step {
             label(
                 p,
@@ -612,13 +631,26 @@ fn inspector(p: &mut ChildSpawnerCommands, state: &Editor, preview: Option<Handl
                 BRIGHT,
             );
         } else {
-            label(p, "策略设置", 16., BRIGHT);
+            label(p, "属性", 16., BRIGHT);
         }
         rule(p);
         p.spawn(pane(state, 2)).with_children(|p| {
             match step.map(|step| &step.action) {
-                None => settings(p, state),
-                Some(StepAction::Script { module, export }) => {
+                None => workflow::properties(p, state),
+                Some(StepAction::Set { variable, value }) => {
+                    workflow::assign(p, state, variable, value)
+                }
+                Some(StepAction::Branch {
+                    condition,
+                    then,
+                    otherwise,
+                }) => workflow::branch(p, state, condition, then.len(), otherwise.len()),
+                Some(StepAction::Script {
+                    module,
+                    export,
+                    inputs,
+                    outputs,
+                }) => {
                     field(p, Field::Module, "脚本路径", module);
                     field(
                         p,
@@ -635,6 +667,7 @@ fn inspector(p: &mut ChildSpawnerCommands, state: &Editor, preview: Option<Handl
                     if state.pending.contains_key(module) {
                         label(p, "默认返回 true，保存后可编辑", 13., MINT);
                     }
+                    workflow::ports(p, state, inputs, outputs);
                 }
                 Some(StepAction::Log { message }) => field(p, Field::Message, "日志文本", message),
                 Some(StepAction::Delay { duration_ms }) => {
@@ -670,7 +703,9 @@ fn inspector(p: &mut ChildSpawnerCommands, state: &Editor, preview: Option<Handl
         if step.is_some() {
             rule(p);
             p.spawn(line(36., 8.)).with_children(|p| {
-                button(p, "复制步骤", Action::Copy, false);
+                if !matches!(step.map(|s| &s.action), Some(StepAction::Branch { .. })) {
+                    button(p, "复制步骤", Action::Copy, false);
+                }
                 spacer(p);
                 button(p, "删除步骤", Action::Delete, false);
             });

@@ -1,4 +1,7 @@
+use super::workflow::{Edit, Navigation, NodeKey, literal, step_id, walk};
 use crate::{
+    controller::events::ObservationCondition,
+    perception::types::TextObservation,
     perception::types::{
         CaptureTarget, ImageCondition, ImageConditionKind, ImagePosition, ImageSearch,
         PositionUnit, Region,
@@ -6,6 +9,7 @@ use crate::{
     reaction::sdk_types::{
         ClickRepeatOption, DelayCondition, DelayConditionKind, ScreenPoint, UiCondition,
     },
+    strategy::expression::ValueType,
     strategy::*,
 };
 use bevy::prelude::Resource;
@@ -13,6 +17,8 @@ use std::{collections::BTreeMap, fs, io::Write, path::Path};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
+    Set,
+    Branch,
     Image,
     Script,
     Click,
@@ -24,6 +30,8 @@ pub enum Kind {
 impl Kind {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Set => "设置变量",
+            Self::Branch => "条件分支",
             Self::Image => "等待图像",
             Self::Script => "脚本",
             Self::Click => "点击",
@@ -36,6 +44,15 @@ impl Kind {
     fn action(self) -> StepAction {
         let origin = ScreenPoint { x: 0, y: 0 };
         match self {
+            Self::Set => StepAction::Set {
+                variable: String::new(),
+                value: literal(0),
+            },
+            Self::Branch => StepAction::Branch {
+                condition: literal(true),
+                then: vec![],
+                otherwise: vec![],
+            },
             Self::Click => StepAction::Click {
                 position: origin,
                 repeat: None,
@@ -53,6 +70,8 @@ impl Kind {
                 condition: empty_image(),
             },
             Self::Script => StepAction::Script {
+                inputs: vec![],
+                outputs: vec![],
                 module: String::new(),
                 export: None,
             },
@@ -60,7 +79,7 @@ impl Kind {
     }
 }
 
-fn empty_image() -> UiCondition {
+pub(super) fn empty_image() -> UiCondition {
     UiCondition::Image(ImageCondition {
         kind: ImageConditionKind::Image,
         target: CaptureTarget::default(),
@@ -107,6 +126,14 @@ impl Mode {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Field {
+    ItemName,
+    Initial,
+    Refresh,
+    Timer,
+    Color,
+    InputName(usize),
+    OutputName(usize),
+    Literal(NodeKey, ValueType),
     Name,
     Id,
     Key,
@@ -135,6 +162,8 @@ pub enum Field {
 
 #[derive(bevy::prelude::Message, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
+    Edit(Edit),
+    Preview,
     New,
     Open,
     Reload,
@@ -162,6 +191,8 @@ pub enum Command {
 #[derive(Resource)]
 pub struct Editor {
     pub doc: Document,
+    pub nav: Navigation,
+    pub picker: Option<NodeKey>,
     pub current: usize,
     pub selected: Option<usize>,
     pub pending: BTreeMap<String, Vec<u8>>,
@@ -180,66 +211,26 @@ fn fresh_strategy(index: usize) -> Declaration {
     }
 }
 
-fn step_id(strategy: &Declaration) -> String {
-    let mut index = strategy.steps.len() + 1;
-    while strategy
-        .steps
-        .iter()
-        .any(|s| s.id == format!("step-{index}"))
-    {
-        index += 1;
-    }
-    format!("step-{index}")
-}
-
-pub fn image_of(strategy: &Declaration, step: Option<usize>) -> Option<&ImageCondition> {
-    match step {
-        Some(index) => match &strategy.steps[index].action {
-            StepAction::Wait {
-                condition: UiCondition::Image(image),
-            } => Some(image),
-            _ => None,
-        },
-        None => match &strategy.trigger {
-            Some(Trigger::Condition(UiCondition::Image(image))) => Some(image),
-            _ => None,
-        },
-    }
-}
-
-fn image_mut(strategy: &mut Declaration, step: Option<usize>) -> Option<&mut ImageCondition> {
-    match step {
-        Some(index) => match &mut strategy.steps[index].action {
-            StepAction::Wait {
-                condition: UiCondition::Image(image),
-            } => Some(image),
-            _ => None,
-        },
-        None => match &mut strategy.trigger {
-            Some(Trigger::Condition(UiCondition::Image(image))) => Some(image),
-            _ => None,
-        },
-    }
-}
-
 fn optional(s: &str) -> Option<String> {
     (!s.is_empty()).then(|| s.to_owned())
 }
 
-fn number<T: std::str::FromStr>(s: &str) -> Result<T, String> {
+pub(super) fn number<T: std::str::FromStr>(s: &str) -> Result<T, String> {
     s.trim()
         .parse()
         .map_err(|_| format!("请输入有效数字 · {s}"))
 }
 
 pub fn set_field(
+    nav: &mut Navigation,
     strategy: &mut Declaration,
     index: Option<usize>,
     field: Field,
     value: &str,
 ) -> Result<(), String> {
     use Field::*;
-    if let Some(image) = image_mut(strategy, index) {
+    nav.apply_field(strategy, index, field, value)?;
+    if let Some(image) = nav.image_mut(strategy, index) {
         match field {
             Template => image.template = value.into(),
             Threshold => {
@@ -285,7 +276,7 @@ pub fn set_field(
         }
     }
     if let Some(i) = index {
-        match (&mut strategy.steps[i].action, field) {
+        match (&mut nav.steps_mut(strategy)[i].action, field) {
             (StepAction::Log { message }, Message) => *message = value.into(),
             (StepAction::Script { module, .. }, Module) => *module = value.into(),
             (StepAction::Script { export, .. }, Export) => *export = optional(value),
@@ -353,6 +344,8 @@ impl Editor {
         let mut state = Self {
             current: index.min(doc.collection.strategies.len() - 1),
             selected: None,
+            nav: Navigation::default(),
+            picker: None,
             doc,
             pending: BTreeMap::new(),
             dirty,
@@ -374,7 +367,7 @@ impl Editor {
     }
 
     pub fn image(&self) -> Option<&ImageCondition> {
-        image_of(self.strategy(), self.selected)
+        self.nav.image(self.strategy(), self.selected)
     }
 
     pub fn reference(&self, path: &Path) -> String {
@@ -419,9 +412,22 @@ impl Editor {
     }
 
     pub fn capture(&mut self, bytes: Vec<u8>, region: Region) {
+        let nav = self.nav.clone();
+        if let Some(TextObservation::Text {
+            region: area,
+            target,
+            ..
+        }) = nav.text_mut(self.strategy_mut())
+        {
+            *area = region;
+            *target = CaptureTarget::default();
+            self.dirty = true;
+            self.feedback("已选择 OCR 屏幕区域");
+            return;
+        }
         let path = self.stage("assets", "png", bytes);
         let step = self.selected;
-        let image = image_mut(self.strategy_mut(), step).unwrap();
+        let image = nav.image_mut(self.strategy_mut(), step).unwrap();
         image.template = path;
         image.target = CaptureTarget::default();
         image.anchor = Default::default();
@@ -438,6 +444,21 @@ impl Editor {
     }
 
     pub fn change(&mut self, command: Command) {
+        if let Command::Edit(action) = command {
+            self.edit(action);
+            return;
+        }
+        self.picker = None;
+        if command == Command::Target && self.toggle_ocr_target() {
+            return;
+        }
+        if matches!(
+            command,
+            Command::Settings | Command::Append | Command::Select(_)
+        ) {
+            self.nav = Navigation::default();
+        }
+        let nav = self.nav.clone();
         let index = self.selected;
         let mut script = None;
         if command == Command::NewScript {
@@ -490,38 +511,49 @@ impl Editor {
             }
             Command::Add(kind) => {
                 let id = step_id(s);
-                s.steps.push(Step {
-                    id,
-                    action: kind.action(),
-                });
-                self.selected = Some(s.steps.len() - 1);
+                let mut action = kind.action();
+                if let StepAction::Set { variable, value } = &mut action
+                    && let Some(first) = s.variables.first()
+                {
+                    *variable = first.name.clone();
+                    if !first.initial.is_null() {
+                        *value = literal(first.initial.clone());
+                    }
+                }
+                let steps = nav.steps_mut(s);
+                steps.push(Step { id, action });
+                self.selected = Some(steps.len() - 1);
                 self.scroll[1] = f32::MAX;
             }
             Command::Copy => {
                 let i = index.unwrap();
-                let mut step = s.steps[i].clone();
+                let mut step = nav.steps(s)[i].clone();
                 step.id = step_id(s);
-                s.steps.insert(i + 1, step);
+                nav.steps_mut(s).insert(i + 1, step);
                 self.selected = Some(i + 1);
             }
             Command::Delete => {
                 let i = index.unwrap();
-                s.steps.remove(i);
-                self.selected = (!s.steps.is_empty()).then(|| i.min(s.steps.len() - 1));
+                let steps = nav.steps_mut(s);
+                steps.remove(i);
+                self.selected = (!steps.is_empty()).then(|| i.min(steps.len() - 1));
             }
             Command::Move(from, to) => {
-                let step = s.steps.remove(from);
-                s.steps.insert(to, step);
+                let steps = nav.steps_mut(s);
+                let step = steps.remove(from);
+                steps.insert(to, step);
                 self.selected = Some(to);
             }
             Command::NewScript => {
-                s.steps[index.unwrap()].action = StepAction::Script {
-                    module: script.unwrap(),
-                    export: None,
-                };
+                if let StepAction::Script { module, export, .. } =
+                    &mut nav.steps_mut(s)[index.unwrap()].action
+                {
+                    *module = script.unwrap();
+                    *export = None;
+                }
             }
             Command::Search => {
-                let image = image_mut(s, index).unwrap();
+                let image = nav.image_mut(s, index).unwrap();
                 image.search = match &image.search {
                     None => Some(ImageSearch::Position {
                         position: ImagePosition {
@@ -543,7 +575,7 @@ impl Editor {
                 };
             }
             Command::Target => {
-                let image = image_mut(s, index).unwrap();
+                let image = nav.image_mut(s, index).unwrap();
                 image.target = match image.target {
                     CaptureTarget::Window { .. } => CaptureTarget::default(),
                     _ => CaptureTarget::Window {
@@ -568,15 +600,24 @@ impl Editor {
         self.validate()?;
         let mut refs = Vec::new();
         for strategy in &self.doc.collection.strategies {
-            if let Some(image) = image_of(strategy, None) {
+            if let Some(Trigger::Condition(UiCondition::Image(image))) = &strategy.trigger {
                 refs.push(image.template.clone());
             }
-            for (i, step) in strategy.steps.iter().enumerate() {
-                if let Some(image) = image_of(strategy, Some(i)) {
+            for observation in strategy.observations.values() {
+                if let ObservationCondition::Ui(UiCondition::Image(image)) = observation {
                     refs.push(image.template.clone());
-                } else if let StepAction::Script { module, .. } = &step.action {
-                    refs.push(module.clone());
                 }
+            }
+            for steps in
+                std::iter::once(&strategy.steps).chain(strategy.flows.iter().map(|f| &f.steps))
+            {
+                walk(steps, &mut |step| match &step.action {
+                    StepAction::Wait {
+                        condition: UiCondition::Image(image),
+                    } => refs.push(image.template.clone()),
+                    StepAction::Script { module, .. } => refs.push(module.clone()),
+                    _ => {}
+                });
             }
         }
         let mut created = Vec::new();

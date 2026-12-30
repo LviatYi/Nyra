@@ -37,13 +37,21 @@ export interface StrategyStore {
     flush(): void;
 }
 
+export type Scalar = boolean | number | string;
+
 export interface StrategyState {
+    readonly variables: Readonly<Record<string, Scalar | null>>;
+    setVariable(name: string, value: Scalar): void;
     readonly strategyId: string;
     readonly storage: StrategyStore;
 }
 
-export type StepContext = NyraContext & StrategyState & { readonly stepId: string };
-export type ScriptStep = (ctx: StepContext) => boolean | void;
+export type StepContext<Inputs = Record<string, Scalar | null>> = NyraContext & StrategyState & {
+    readonly stepId: string;
+    readonly inputs: Readonly<Inputs>;
+};
+export type ScriptStep<Inputs = Record<string, Scalar | null>, Outputs = boolean | void> =
+    (ctx: StepContext<Inputs>) => Outputs;
 
 export type ObservationStatus = "matched" | "notMatched" | "unknown" | "error";
 

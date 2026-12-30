@@ -3,9 +3,9 @@ import {readSync, writeSync} from "node:fs";
 import {fileURLToPath} from "node:url";
 import {loadProject} from "./project";
 import distribution from "./bun.json";
-import {createContext as createSdkContext, type NyraContext, type StrategyStore, type StoredValue} from "./sdk";
+import {createContext as createSdkContext, type NyraContext, type Scalar, type StoredValue} from "./sdk";
 
-const protocolVersion = 9;
+const protocolVersion = 10;
 type Project = Awaited<ReturnType<typeof loadProject>>;
 let project: Project;
 const exit: (code: number) => never = process.exit.bind(process);
@@ -85,13 +85,15 @@ function captureSourceLine(): number {
     throw new Error("Unable to locate the strategy source line");
 }
 
-function createStorage(strategyId: string): StrategyStore {
+function createStorage(strategyId: string) {
     function request(kind: string, key?: string, value?: StoredValue) {
         if (kind !== "flush" && (typeof key !== "string" || !key)) {
             throw new Error("Expected a non-empty storage key");
         }
-        if (kind === "set" && value === undefined) throw new Error("Cannot store undefined");
-        writeMessage({version: protocolVersion, event: "storage", strategyId, operation: {kind, key, value}});
+        if ((kind === "set" || kind === "variable") && value === undefined) throw new Error("Cannot store undefined");
+        writeMessage(kind === "variable"
+            ? {version: protocolVersion, event: "variable", strategyId, key, value}
+            : {version: protocolVersion, event: "storage", strategyId, operation: {kind, key, value}});
         const result = JSON.parse(readLine());
         if (result.version !== protocolVersion || result.event !== "storageResult" || typeof result.ok !== "boolean") {
             throw new Error("Invalid storage response");
@@ -100,6 +102,7 @@ function createStorage(strategyId: string): StrategyStore {
         return result.value;
     }
     return Object.freeze({
+        setVariable: (key: string, value: Scalar) => request("variable", key, value),
         get: (key: string) => request("get", key),
         set: (key: string, value: StoredValue) => request("set", key, value),
         delete: (key: string) => request("delete", key),
@@ -109,7 +112,7 @@ function createStorage(strategyId: string): StrategyStore {
 
 function receive(): any {
     while (true) {
-        const message = JSON.parse(readLine());
+        const message = JSON.parse(readLine(1024 * 1024));
         if (message?.version !== protocolVersion) throw new Error("Unexpected protocol version");
         if (message.event !== "invoke") return message;
         const {binding, callback, invocationId, payload, runId, nextRequestId} = message;
@@ -117,7 +120,7 @@ function receive(): any {
         const parent = activeRun;
         activeRun = callback === "execute" ? {runId, nextRequestId} : undefined;
         try {
-            const value = project.invoke(binding, payload, activeRun && createContext(activeRun));
+            const value = project.invoke(binding, payload, message.variables, activeRun && createContext(activeRun));
             writeMessage({...reply, value});
         } catch (error) {
             writeMessage({...reply, error: errorText(error)});

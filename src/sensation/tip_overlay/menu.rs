@@ -11,7 +11,7 @@ use bevy::{
     text::{FontSourceTemplate, GenericFontFamily},
     window::PrimaryWindow,
 };
-use global_hotkey::hotkey::{Code, HotKey};
+use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 
 pub(super) const ITEM_HEIGHT: f32 = 24.0;
 pub(super) const HINT_HEIGHT: f32 = 16.0;
@@ -285,7 +285,15 @@ pub(super) fn update_menu(
     if menu_open {
         bindings.extend(actions.shortcut_keys());
     }
+    let resume = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyE);
+    let hidden = !active && !bindings.contains(&resume);
+    if hidden {
+        bindings.push(resume);
+    }
     hotkeys.set_active(&bindings)?;
+    if hidden && hotkeys.just_pressed(resume) {
+        requests.write(Request::Resume);
+    }
     for action in &actions.0 {
         if menu_open && hotkeys.just_pressed(action.hotkey) {
             requests.write(action.request);

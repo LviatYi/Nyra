@@ -156,17 +156,30 @@ impl ImageCondition {
         base_dir: &Path,
         impressions: ImpressionStore,
     ) -> Result<Self, String> {
+        Self::prepare_template(config, base_dir, impressions, None)
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn prepare_template(
+        config: ConditionConfig,
+        base_dir: &Path,
+        impressions: ImpressionStore,
+        pending: Option<&[u8]>,
+    ) -> Result<Self, String> {
         validate_condition(&config)?;
         validate_screen_target(&config.target)?;
         let template_path = base_dir.join(&config.template);
-        let image = xcap::image::open(&template_path)
-            .map_err(|error| {
-                format!(
-                    "Unable to load template {}: {error}",
-                    template_path.display()
-                )
-            })?
-            .into_rgba8();
+        let image = match pending {
+            Some(data) => xcap::image::load_from_memory(data),
+            None => xcap::image::open(&template_path),
+        }
+        .map_err(|error| {
+            format!(
+                "Unable to load template {}: {error}",
+                template_path.display()
+            )
+        })?
+        .into_rgba8();
         let mut hash = blake3::Hasher::new();
         hash.update(if config.scale_invariant {
             b"nyra-scaled-search-v2"

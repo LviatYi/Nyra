@@ -46,6 +46,9 @@ pub(crate) enum Status {
 )]
 pub(crate) enum Signal {
     Refresh,
+    FlowTimer {
+        id: String,
+    },
     Timer {
         elapsed_ms: u64,
     },
@@ -66,6 +69,7 @@ pub(crate) enum Signal {
 #[derive(Default)]
 pub(crate) struct Updates {
     pub(crate) paused: bool,
+    pub(crate) executing_flow: bool,
     pub(crate) hidden: BTreeSet<usize>,
     pub(crate) eligible: BTreeSet<usize>,
     pub(crate) tip_text: HashMap<usize, String>,
@@ -222,8 +226,14 @@ impl Watch {
     }
 }
 
+enum Tick {
+    Refresh,
+    Callback,
+    Flow(String),
+}
+
 struct Timer {
-    refresh: bool,
+    tick: Tick,
     index: usize,
     period: Duration,
     due: Instant,
@@ -232,8 +242,8 @@ struct Timer {
 #[derive(Default)]
 pub(crate) struct EventSource {
     timers: Vec<Timer>,
-    stop: Option<mpsc::Sender<()>>,
-    observer: Option<JoinHandle<()>>,
+    stop: Vec<mpsc::Sender<()>>,
+    observers: Vec<JoinHandle<()>>,
 }
 
 impl EventSource {
@@ -248,19 +258,26 @@ impl EventSource {
         let mut watches = Vec::new();
         for (index, job) in jobs.iter().enumerate() {
             let strategy = &registry.entries[index];
-            for (refresh, ms) in [(false, strategy.timer_ms), (true, strategy.tip_refresh_ms)] {
-                if let Some(ms) = ms {
-                    let period = Duration::from_millis(ms);
-                    let due = Instant::now()
-                        .checked_add(period)
-                        .ok_or("Timer period is too large")?;
-                    source.timers.push(Timer {
-                        index,
-                        refresh,
-                        period,
-                        due,
-                    });
+            let timers = strategy.flows.iter().filter_map(|flow| match flow.on {
+                crate::strategy::Event::Timer { period_ms } => {
+                    Some((Tick::Flow(flow.id.clone()), period_ms))
                 }
+                _ => None,
+            });
+            for (tick, ms) in timers
+                .chain(strategy.timer_ms.map(|ms| (Tick::Callback, ms)))
+                .chain(strategy.tip_refresh_ms.map(|ms| (Tick::Refresh, ms)))
+            {
+                let period = Duration::from_millis(ms);
+                let due = Instant::now()
+                    .checked_add(period)
+                    .ok_or("Timer period is too large")?;
+                source.timers.push(Timer {
+                    index,
+                    tick,
+                    period,
+                    due,
+                });
             }
             for (name, condition) in &strategy.observations {
                 watches.push(Watch::prepare(
@@ -283,10 +300,16 @@ impl EventSource {
                 )?);
             }
         }
-        if !watches.is_empty() {
+        let workers = watches.len().min(4);
+        let mut groups: Vec<Vec<Watch>> = (0..workers).map(|_| Vec::new()).collect();
+        for (i, watch) in watches.into_iter().enumerate() {
+            groups[i % workers].push(watch);
+        }
+        for mut watches in groups {
+            let updates = updates.clone();
             let (stop, stopped) = mpsc::channel();
-            source.stop = Some(stop);
-            source.observer = Some(
+            source.stop.push(stop);
+            source.observers.push(
                 thread::Builder::new()
                     .name("nyra-observer".into())
                     .spawn(move || {
@@ -325,7 +348,11 @@ impl EventSource {
         Ok(source)
     }
 
-    pub(crate) fn next(&mut self, updates: &Mutex<Updates>) -> Option<(usize, Signal)> {
+    pub(crate) fn next(
+        &mut self,
+        updates: &Mutex<Updates>,
+        allowed: impl Fn(usize, &Signal) -> bool,
+    ) -> Option<(usize, Signal)> {
         let now = Instant::now();
         let mut updates = updates.lock().unwrap();
         if updates.paused {
@@ -335,9 +362,10 @@ impl EventSource {
             if now < timer.due
                 || updates.pending.iter().any(|(index, signal)| {
                     *index == timer.index
-                        && match signal {
-                            Signal::Timer { .. } => !timer.refresh,
-                            Signal::Refresh => timer.refresh,
+                        && match (signal, &timer.tick) {
+                            (Signal::Timer { .. }, Tick::Callback)
+                            | (Signal::Refresh, Tick::Refresh) => true,
+                            (Signal::FlowTimer { id }, Tick::Flow(name)) => id == name,
                             _ => false,
                         }
                 })
@@ -346,23 +374,27 @@ impl EventSource {
             }
             let elapsed = timer.period + now.duration_since(timer.due);
             timer.due = now + timer.period;
-            let signal = if timer.refresh {
-                Signal::Refresh
-            } else {
-                Signal::Timer {
+            let signal = match &timer.tick {
+                Tick::Refresh => Signal::Refresh,
+                Tick::Flow(id) => Signal::FlowTimer { id: id.clone() },
+                Tick::Callback => Signal::Timer {
                     elapsed_ms: elapsed.as_millis() as u64,
-                }
+                },
             };
             updates.pending.push_back((timer.index, signal));
         }
-        updates.pending.pop_front()
+        let pos = updates
+            .pending
+            .iter()
+            .position(|(index, signal)| allowed(*index, signal))?;
+        updates.pending.remove(pos)
     }
 }
 
 impl Drop for EventSource {
     fn drop(&mut self) {
-        self.stop.take();
-        if let Some(worker) = self.observer.take() {
+        self.stop.clear();
+        for worker in self.observers.drain(..) {
             let _ = worker.join();
         }
     }

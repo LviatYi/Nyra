@@ -1,5 +1,8 @@
 mod document;
+pub(crate) mod expression;
 mod model;
+
+use expression::{Expr, Types, ValueType, Values};
 
 pub(crate) use document::Document;
 pub(crate) use model::*;
@@ -39,10 +42,38 @@ pub(crate) struct Binding {
     export: String,
 }
 
-#[derive(Clone)]
+pub(crate) type Plan = std::sync::Arc<[(String, Operation)]>;
+
 pub(crate) enum Operation {
     Native(StepAction),
-    Script(usize),
+    Script {
+        binding: usize,
+        inputs: Vec<Input>,
+        outputs: Vec<Output>,
+    },
+    Set(String, Expr),
+    Branch {
+        condition: Expr,
+        then: Plan,
+        otherwise: Plan,
+    },
+}
+
+pub(crate) fn requires_worker(plan: &Plan) -> bool {
+    plan.iter().any(|(_, op)| match op {
+        Operation::Set(..) => false,
+        Operation::Branch {
+            then, otherwise, ..
+        } => requires_worker(then) || requires_worker(otherwise),
+        _ => true,
+    })
+}
+
+pub(crate) struct CompiledFlow {
+    pub id: String,
+    pub on: Event,
+    pub plan: Plan,
+    pub requires_worker: bool,
 }
 
 pub(crate) struct Strategy {
@@ -51,7 +82,14 @@ pub(crate) struct Strategy {
     pub timer_ms: Option<u64>,
     pub tip_refresh_ms: Option<u64>,
     pub callbacks: BTreeMap<Hook, usize>,
-    pub steps: Vec<(String, Operation)>,
+    pub steps: Plan,
+    pub flows: Vec<CompiledFlow>,
+    pub variables: Vec<Variable>,
+    pub state: Values,
+    pub when: Option<Expr>,
+    pub template: String,
+    pub bindings: Vec<Input>,
+    pub uses_storage: bool,
     pub text: String,
 }
 
@@ -80,6 +118,8 @@ impl Project {
         let base = entry.parent().ok_or("Expected a project file")?;
         let collection = if let Some(path) = script {
             let action = StepAction::Script {
+                inputs: Vec::new(),
+                outputs: Vec::new(),
                 module: path.to_str().ok_or("Invalid script path")?.to_owned(),
                 export: None,
             };
@@ -172,22 +212,84 @@ fn validate_condition(
     Ok(())
 }
 
+fn unique<'a>(names: impl Iterator<Item = &'a str>, kind: &str) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for name in names {
+        if name.trim().is_empty() || name.contains(['.', '{', '}']) || !seen.insert(name) {
+            return Err(format!("Invalid or duplicate {kind} name '{name}'"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_inputs(inputs: &[Input], types: &Types) -> Result<(), String> {
+    unique(inputs.iter().map(|v| v.name.as_str()), "input")?;
+    for input in inputs {
+        input
+            .value
+            .infer(types)
+            .map_err(|e| format!("{}: {e}", input.name))?;
+    }
+    Ok(())
+}
+
 impl Step {
     fn compile(
         steps: Vec<Self>,
         exists: &dyn Fn(&str) -> bool,
         bind: &mut impl FnMut(Script) -> Result<usize, String>,
-    ) -> Result<Vec<(String, Operation)>, String> {
+        mut scope: Types,
+        ids: &mut BTreeSet<String>,
+    ) -> Result<Plan, String> {
         let mut plan = Vec::with_capacity(steps.len());
-        let mut ids = BTreeSet::new();
         for Step { id, action } in steps {
             if id.trim().is_empty() || !ids.insert(id.clone()) {
                 return Err(format!("Expected a unique non-empty step id: '{id}'"));
             }
             let operation = match action {
-                StepAction::Script { module, export } => Operation::Script(
-                    bind(Script { module, export }).map_err(|e| format!("Step '{id}': {e}"))?,
-                ),
+                StepAction::Script {
+                    module,
+                    export,
+                    inputs,
+                    outputs,
+                } => {
+                    validate_inputs(&inputs, &scope).map_err(|e| format!("Step '{id}': {e}"))?;
+                    unique(outputs.iter().map(|v| v.name.as_str()), "output")?;
+                    for output in &outputs {
+                        scope.insert(format!("out.{id}.{}", output.name), output.ty);
+                    }
+                    let binding =
+                        bind(Script { module, export }).map_err(|e| format!("Step '{id}': {e}"))?;
+                    Operation::Script {
+                        binding,
+                        inputs,
+                        outputs,
+                    }
+                }
+                StepAction::Set { variable, value } => {
+                    let key = format!("var.{variable}");
+                    let ty = scope
+                        .get(&key)
+                        .ok_or_else(|| format!("Step '{id}': unknown variable '{variable}'"))?;
+                    value
+                        .check(&scope, *ty)
+                        .map_err(|e| format!("Step '{id}': {e}"))?;
+                    Operation::Set(key, value)
+                }
+                StepAction::Branch {
+                    condition,
+                    then,
+                    otherwise,
+                } => {
+                    condition
+                        .check(&scope, ValueType::Boolean)
+                        .map_err(|e| format!("Step '{id}': {e}"))?;
+                    Operation::Branch {
+                        condition,
+                        then: Self::compile(then, exists, bind, scope.clone(), ids)?,
+                        otherwise: Self::compile(otherwise, exists, bind, scope.clone(), ids)?,
+                    }
+                }
                 StepAction::Click {
                     repeat: Some(ref repeat),
                     ..
@@ -209,7 +311,7 @@ impl Step {
             };
             plan.push((id, operation));
         }
-        Ok(plan)
+        Ok(plan.into())
     }
 }
 
@@ -234,8 +336,53 @@ impl Declaration {
         if self.timer_ms.is_some() != self.on_timer.is_some() {
             return Err("timerMs and onTimer must be declared together".into());
         }
-        if !self.observations.is_empty() && self.on_observation.is_none() {
-            return Err("observations require onObservation".into());
+        unique(self.variables.iter().map(|v| v.name.as_str()), "variable")?;
+        unique(self.flows.iter().map(|f| f.id.as_str()), "flow")?;
+        for var in &self.variables {
+            if !var.initial.is_null() && !var.ty.accepts(&var.initial) {
+                return Err(format!("Invalid initial value of '{}'", var.name));
+            }
+        }
+        for flow in &self.flows {
+            if let Event::Timer { period_ms } = flow.on
+                && !(10..=9_007_199_254_740_991).contains(&period_ms)
+            {
+                return Err(format!(
+                    "Flow '{}' requires periodMs of at least 10 ms",
+                    flow.id
+                ));
+            }
+            if let Event::Observation { name } = &flow.on
+                && (self.observations.is_empty()
+                    || name
+                        .as_ref()
+                        .is_some_and(|n| !self.observations.contains_key(n)))
+            {
+                return Err(format!(
+                    "Flow '{}' requires an existing observation",
+                    flow.id
+                ));
+            }
+        }
+        let types = expression::sources(self);
+        if let Some(condition) = &self.tip.when {
+            condition
+                .check(&types, ValueType::Boolean)
+                .map_err(|e| format!("tip.when: {e}"))?;
+        }
+        if !self.tip.bindings.is_empty()
+            || matches!(&self.tip.text, Some(TipText::Static(text)) if text.contains("${"))
+        {
+            validate_inputs(&self.tip.bindings, &types)?;
+            let Some(TipText::Static(text)) = &self.tip.text else {
+                return Err("tip.bindings require a text template".into());
+            };
+            for part in text.split("${").skip(1) {
+                let (key, _) = part.split_once('}').ok_or("Unclosed tip placeholder")?;
+                if !self.tip.bindings.iter().any(|b| b.name == key) {
+                    return Err(format!("Unknown tip binding '{key}'"));
+                }
+            }
         }
         for (name, observation) in &self.observations {
             if name.trim().is_empty() || name == "trigger" {
@@ -264,6 +411,8 @@ impl Declaration {
         bindings: &mut Vec<Binding>,
     ) -> Result<(Strategy, Job), String> {
         self.validate(exists)?;
+        let scope = expression::sources(&self);
+        let first = bindings.len();
         let mut bind = |script: Script| {
             let export = script.export.unwrap_or_else(|| "default".into());
             let module = script.module;
@@ -297,6 +446,8 @@ impl Declaration {
             return Err("Expected a non-empty tip or name".into());
         }
         if self.tip.refresh_ms.is_some()
+            && self.tip.when.is_none()
+            && self.tip.bindings.is_empty()
             && self.tip.visible.is_none()
             && !callbacks.contains_key(&Hook::TipText)
         {
@@ -316,7 +467,31 @@ impl Declaration {
                 callbacks.insert(hook, bind(script)?);
             }
         }
-        let steps = Step::compile(self.steps, exists, &mut bind)?;
+        let steps = Step::compile(
+            self.steps,
+            exists,
+            &mut bind,
+            scope.clone(),
+            &mut BTreeSet::new(),
+        )?;
+        let mut flows = Vec::new();
+        for Flow { id, on, steps } in self.flows {
+            let plan = Step::compile(
+                steps,
+                exists,
+                &mut bind,
+                scope.clone(),
+                &mut BTreeSet::new(),
+            )
+            .map_err(|e| format!("Flow '{id}': {e}"))?;
+            flows.push(CompiledFlow {
+                id,
+                on,
+                requires_worker: requires_worker(&plan),
+                plan,
+            });
+        }
+        let uses_storage = bindings.len() > first || self.variables.iter().any(|v| v.persist);
         let (key, global) = match &self.trigger {
             Some(Trigger::Schedule(Schedule::Hotkey { key })) => {
                 if self.hotkey.is_some() {
@@ -376,6 +551,13 @@ impl Declaration {
                 timer_ms: self.timer_ms,
                 tip_refresh_ms: self.tip.refresh_ms,
                 callbacks,
+                flows,
+                variables: self.variables,
+                state: Values::new(),
+                when: self.tip.when,
+                template: text.clone(),
+                bindings: self.tip.bindings,
+                uses_storage,
                 steps,
                 text,
             },

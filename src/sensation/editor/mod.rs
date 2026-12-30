@@ -2,6 +2,7 @@ mod capture;
 mod platform;
 mod state;
 mod ui;
+mod workflow;
 
 use self::{
     platform::{FileKind, hwnd, pick},
@@ -220,7 +221,12 @@ fn enter(
         }
     }
     if let Some(runner) = runner {
-        runner.updates.lock().unwrap().paused = true;
+        let mut updates = runner.updates.lock().unwrap();
+        if updates.executing_flow {
+            drop(updates);
+            return platform::error(owner, "事件流程正在执行，请稍后重试");
+        }
+        updates.paused = true;
     }
     *mode = OverlayPresentation::Editor;
 }
@@ -417,7 +423,7 @@ fn interact(
                     {
                         border.top = accent;
                     }
-                    if i + 1 == state.strategy().steps.len() && offset >= 0. {
+                    if i + 1 == state.steps().len() && offset >= 0. {
                         border.bottom = accent;
                     }
                     if gesture.pressed.is_some_and(|(pressed, _)| pressed == hit.0) {
@@ -489,15 +495,25 @@ fn execute(editor: &mut Editor, action: Action, owner: HWND) -> Result<(), Strin
             };
             if let Some(path) = pick(owner, editor.doc.base(), kind)? {
                 let reference = editor.reference(&path);
-                set_field(editor.strategy_mut(), index, field, &reference)?;
+                set_field(
+                    &mut editor.nav.clone(),
+                    editor.strategy_mut(),
+                    index,
+                    field,
+                    &reference,
+                )?;
                 editor.dirty = true;
                 editor.feedback("已选择资源");
             }
         }
+        Action::Preview => {
+            let store = ImpressionStore::open(editor.doc.base().join(".nyra-impressions.json"));
+            let result = platform::without_window(owner, || editor.preview(&store))?;
+            editor.status = result;
+            editor.error = false;
+        }
         Action::OpenScript => {
-            if let StepAction::Script { module, .. } =
-                &editor.strategy().steps[index.unwrap()].action
-            {
+            if let StepAction::Script { module, .. } = &editor.steps()[index.unwrap()].action {
                 platform::edit_script(owner, &editor.doc.base().join(module))?;
             }
         }
@@ -544,15 +560,28 @@ fn process(
     {
         return;
     }
-    if !discard && !changes.is_empty() && action != Action::Delete {
+    let remove = matches!(action, Action::Edit(workflow::Edit::Remove));
+    if (remove
+        || (action == Action::Delete
+            && state
+                .selected
+                .is_some_and(|i| matches!(state.steps()[i].action, StepAction::Branch { .. }))))
+        && !platform::confirm(owner, "删除此项及其包含的全部步骤？")
+    {
+        return;
+    }
+    if !discard && !changes.is_empty() && !remove && action != Action::Delete {
         let mut draft = state.strategy().clone();
+        let mut nav = state.nav.clone();
         for (field, value) in changes {
-            if let Err(e) = set_field(&mut draft, state.selected, field, &value) {
+            if let Err(e) = set_field(&mut nav, &mut draft, state.selected, field, &value) {
                 state.fail(e);
                 return;
             }
         }
+        state.nav = nav;
         *state.strategy_mut() = draft;
+        state.redraw = true;
         state.dirty = true;
     }
     if action == Action::Capture {

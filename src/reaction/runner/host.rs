@@ -1,5 +1,7 @@
 use super::*;
 
+mod flow;
+
 pub(super) struct Host<'a> {
     pub input: &'a Option<mpsc::SyncSender<Vec<u8>>>,
     pub events: &'a mpsc::Receiver<WorkerEvent>,
@@ -117,18 +119,21 @@ impl Runtime<'_> {
                     strategy.tip_refresh_ms
                 );
             }
-            if !standalone
-                && (!strategy.callbacks.is_empty()
-                    || strategy
-                        .steps
-                        .iter()
-                        .any(|(_, op)| matches!(op, Operation::Script(_))))
-            {
+            if !standalone && strategy.uses_storage {
                 self.storage.open(self.host.cwd, &strategy.id)?;
             }
         }
+        if !self.inspecting() {
+            self.actions = Some(NativeActions::new(
+                self.host.cwd,
+                self.host.cancelled,
+                self.host.impressions,
+            )?);
+        }
         for (index, job) in jobs.jobs.iter_mut().enumerate() {
+            self.initialize(index)?;
             self.invoke(index, Hook::OnStart, Value::Null)??;
+            self.flows(index, None)?;
             self.render(index)??;
             job.tip_mut()
                 .text
@@ -142,13 +147,6 @@ impl Runtime<'_> {
                 self.host.impressions,
                 self.host.updates.clone(),
             )?;
-        }
-        if !self.inspecting() {
-            self.actions = Some(NativeActions::new(
-                self.host.cwd,
-                self.host.cancelled,
-                self.host.impressions,
-            )?);
         }
         startup
             .send(Ok(jobs))
@@ -169,10 +167,15 @@ impl Runtime<'_> {
                 self.host.status.lock().unwrap().state = outcome;
                 self.output_bytes = 0;
             }
-            if let Some((index, signal)) = self.source.next(&self.host.updates) {
+            let signal = self.source.next(&self.host.updates, |_, _| true);
+            let wait = if let Some((index, signal)) = signal {
                 self.dispatch(index, signal)?;
                 self.output_bytes = 0;
-            } else if self.poll()?.is_some() {
+                Duration::ZERO
+            } else {
+                POLL_INTERVAL
+            };
+            if self.poll_for(wait)?.is_some() {
                 return Err("Unexpected idle Bun message".into());
             }
         }
@@ -203,6 +206,10 @@ impl Runtime<'_> {
     }
 
     fn poll(&mut self) -> Result<Option<RunnerMessage>, String> {
+        self.poll_for(POLL_INTERVAL)
+    }
+
+    fn poll_for(&mut self, wait: Duration) -> Result<Option<RunnerMessage>, String> {
         if self
             .stopping
             .is_some_and(|start| start.elapsed() > Duration::from_secs(2))
@@ -219,12 +226,12 @@ impl Runtime<'_> {
             }
             .check()?;
         }
-        match self.host.events.recv_timeout(POLL_INTERVAL) {
+        match self.host.events.recv_timeout(wait) {
             Ok(WorkerEvent::Command(WorkerCommand::Shutdown)) => {
                 self.stopping = Some(Instant::now());
             }
             Ok(WorkerEvent::Command(command @ WorkerCommand::Run { .. })) => {
-                if self.pending.is_some() || self.active.is_some() {
+                if self.pending.is_some() {
                     return Err("Overlapping reaction requests".into());
                 }
                 self.pending = Some(command);
@@ -257,8 +264,10 @@ impl Runtime<'_> {
     }
 
     fn dispatch(&mut self, index: usize, signal: Signal) -> Result<(), String> {
+        self.registry.entries[index].observe(&signal);
+        self.flows(index, Some(&signal))?;
         let hook = match signal {
-            Signal::Refresh => None,
+            Signal::Refresh | Signal::FlowTimer { .. } => None,
             Signal::Timer { .. } => Some(Hook::OnTimer),
             _ => Some(Hook::OnObservation),
         };
@@ -267,7 +276,11 @@ impl Runtime<'_> {
                 eprintln!("[Strategy {index}] {error}");
                 return Ok(());
             }
-            if self.registry.entries[index].tip_refresh_ms.is_some() {
+            let strategy = &self.registry.entries[index];
+            if strategy.tip_refresh_ms.is_some()
+                && strategy.when.is_none()
+                && strategy.bindings.is_empty()
+            {
                 return Ok(());
             }
         }
@@ -281,9 +294,16 @@ impl Runtime<'_> {
         let strategy = &self.registry.entries[index];
         let dynamic = strategy.has(Hook::TipText);
         let conditional = strategy.has(Hook::Visible);
-        if !dynamic && !conditional {
+        if !dynamic && !conditional && strategy.when.is_none() && strategy.bindings.is_empty() {
             return Ok(Ok(()));
         }
+        let presentation = match strategy.presentation() {
+            Ok(Some(text)) => text,
+            other => {
+                self.host.updates.lock().unwrap().hidden.insert(index);
+                return Ok(other.map(|_| ()));
+            }
+        };
         if conditional {
             match self.invoke(index, Hook::Visible, Value::Null)? {
                 Ok(Value::Bool(false)) => {
@@ -297,19 +317,17 @@ impl Runtime<'_> {
         }
         let text = if dynamic {
             match self.invoke(index, Hook::TipText, Value::Null)? {
-                Ok(Value::String(text)) if !text.trim().is_empty() => Some(text),
+                Ok(Value::String(text)) if !text.trim().is_empty() => text,
                 Ok(_) => return Ok(Err("tip.text must return non-empty text".into())),
                 Err(error) => return Ok(Err(error)),
             }
         } else {
-            None
+            presentation
         };
         let mut updates = self.host.updates.lock().unwrap();
         updates.hidden.remove(&index);
         let strategy = &mut self.registry.entries[index];
-        if let Some(text) = text
-            && strategy.text != text
-        {
+        if strategy.text != text {
             strategy.text = text.clone();
             if self.ready && self.interactive {
                 updates.tip_text.insert(index, text);
@@ -343,7 +361,10 @@ impl Runtime<'_> {
         let mut state = match selection {
             Ok(Value::Bool(false)) => RunState::Skipped,
             Err(error) => RunState::ScriptFailed(error),
-            Ok(_) => self.run_steps(index, run_id)?,
+            Ok(_) => {
+                let plan = self.registry.entries[index].steps.clone();
+                self.execute_plan(index, run_id, &plan, &mut Default::default())?
+            }
         };
         match &state {
             RunState::Completed => {
@@ -380,39 +401,6 @@ impl Runtime<'_> {
         Ok(state)
     }
 
-    fn run_steps(&mut self, index: usize, run_id: &str) -> Result<RunState, String> {
-        for position in 0..self.registry.entries[index].steps.len() {
-            let (id, operation) = self.registry.entries[index].steps[position].clone();
-            if self.host.debug.trace {
-                eprintln!("[Reaction {run_id}] Step {} '{id}'", position + 1);
-            }
-            let result = match operation {
-                Operation::Script(binding) => {
-                    let payload = json!({"stepId": id});
-                    self.call(index, Hook::Execute, binding, payload)?
-                }
-                Operation::Native(action) => {
-                    let operation = NativeOperation::Step {
-                        id: id.clone(),
-                        action,
-                    };
-                    self.native(run_id, operation)?.map(|_| Value::Null)
-                }
-            };
-            match result {
-                Ok(Value::Bool(false)) => return Ok(RunState::Skipped),
-                Ok(Value::Null | Value::Bool(true)) => {}
-                Ok(_) => {
-                    return Ok(RunState::ScriptFailed(format!(
-                        "Step '{id}' must return void or boolean"
-                    )));
-                }
-                Err(error) => return Ok(RunState::ScriptFailed(format!("Step '{id}': {error}"))),
-            }
-        }
-        Ok(RunState::Completed)
-    }
-
     fn invoke(&mut self, index: usize, hook: Hook, payload: Value) -> CallbackResult<Value> {
         let Some(&binding) = self.registry.entries[index].callbacks.get(&hook) else {
             return Ok(Ok(Value::Null));
@@ -431,7 +419,16 @@ impl Runtime<'_> {
         self.sequence += 1;
         let invocation_id = self.sequence;
         let started = Instant::now();
+        let variables: serde_json::Map<_, _> = strategy
+            .state
+            .iter()
+            .filter_map(|(key, value)| {
+                key.strip_prefix("var.")
+                    .map(|name| (name.into(), value.clone()))
+            })
+            .collect();
         let command = json!({
+            "variables": variables,
             "version": PROTOCOL_VERSION, "event": "invoke", "invocationId": invocation_id,
             "binding": binding, "callback": hook, "payload": payload,
             "nextRequestId": self.active.as_ref().map(|run| run.next_request_id),
@@ -466,6 +463,21 @@ impl Runtime<'_> {
                         )),
                         None => Ok(value),
                     });
+                }
+                Some(RunnerMessage::Variable {
+                    version: PROTOCOL_VERSION,
+                    strategy_id,
+                    key,
+                    value,
+                }) if strategy_id == self.registry.entries[index].id => {
+                    let result = self.assign(index, &format!("var.{key}"), value);
+                    send_json(
+                        self.host.input,
+                        json!({
+                            "version": PROTOCOL_VERSION, "event": "storageResult",
+                            "ok": result.is_ok(), "error": result.err(),
+                        }),
+                    )?;
                 }
                 Some(RunnerMessage::Storage {
                     version: PROTOCOL_VERSION,
@@ -555,9 +567,15 @@ impl Runtime<'_> {
                 Err(mpsc::TryRecvError::Disconnected) => return Err("SDK worker exited".into()),
                 Err(mpsc::TryRecvError::Empty) => {}
             }
-            if let Some((index, signal)) = self.source.next(&self.host.updates) {
+            if let Some((index, signal)) = self.source.next(&self.host.updates, |index, signal| {
+                !self.registry.entries[index]
+                    .flows
+                    .iter()
+                    .any(|f| f.requires_worker && f.responds(Some(signal)))
+            }) {
                 self.dispatch(index, signal)?;
-            } else if self.poll()?.is_some() {
+            }
+            if self.poll()?.is_some() {
                 return Err("Unexpected message while waiting for SDK completion".into());
             }
         }
