@@ -78,13 +78,13 @@ pub(super) fn configure(app: &mut App) {
                     .run_if(resource_exists::<NoticePlacement>),
             )
                 .run_if(showing_tip)
-                .before(crate::editor::EditorProcessing),
+                .before(super::editor::EditorProcessing),
         )
         .add_systems(
             Update,
             (sync_overlay_visibility, sync_overlay_hit_test)
                 .chain()
-                .after(crate::editor::EditorProcessing)
+                .after(super::editor::EditorProcessing)
                 .run_if(resource_exists::<NoticePlacement>),
         );
 }

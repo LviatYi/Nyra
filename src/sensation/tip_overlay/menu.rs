@@ -1,9 +1,9 @@
 use super::view::{NoticePlacement, cursor_in_window};
 use crate::{
     controller::ActiveJobState,
-    editor::Request,
     job::JobConfig,
     reaction::GlobalHotkeys,
+    sensation::editor::Request,
     settings_default_values::{WINDOW_HEIGHT, WINDOW_WIDTH},
 };
 use bevy::{

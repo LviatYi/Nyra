@@ -59,7 +59,7 @@ impl Plugin for ReactionPlugin {
             update_runner
                 .after(JobProcessing)
                 .after(MenuProcessing)
-                .after(crate::editor::EditorProcessing)
+                .after(crate::sensation::editor::EditorProcessing)
                 .run_if(resource_exists::<ReactionRunner>)
                 .run_if(crate::sensation::tip_overlay::showing_tip),
         );

@@ -1,5 +1,4 @@
 mod controller;
-mod editor;
 mod job;
 mod json_config_loader;
 mod perception;
@@ -17,7 +16,7 @@ use std::{
 use crate::controller::ControllerPlugin;
 use crate::job::{JobConfig, Jobs};
 use crate::reaction::{DebugOptions, GlobalHotkeys, ReactionPlugin, ReactionRunner, RunState};
-use crate::sensation::SensoryPlugin;
+use crate::sensation::{SensoryPlugin, editor};
 use bevy::{
     prelude::*,
     render::{

@@ -664,7 +664,7 @@ pub(super) fn sync_overlay_hit_test(
     menu: Res<ActionMenu>,
     actions: Res<MenuActions>,
     presentation: Res<OverlayPresentation>,
-    panel: Res<crate::editor::Panel>,
+    panel: Res<crate::sensation::editor::Panel>,
     mouse: Res<ButtonInput<MouseButton>>,
     window: Single<(Entity, &Window, &mut CursorOptions), With<PrimaryWindow>>,
     mut window_events: MessageWriter<WindowEvent>,

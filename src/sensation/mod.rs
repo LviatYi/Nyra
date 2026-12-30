@@ -1,3 +1,4 @@
+pub(crate) mod editor;
 mod sensation_config;
 pub mod tip_overlay;
 
@@ -26,7 +27,7 @@ fn configure(app: &mut App) {
         .add_systems(Startup, load_sensation_config);
 
     tip_overlay::configure(app);
-    crate::editor::configure(app);
+    editor::configure(app);
 }
 
 #[cfg(target_os = "windows")]
