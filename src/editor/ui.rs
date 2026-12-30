@@ -221,22 +221,33 @@ fn toolbar(p: &mut ChildSpawnerCommands, state: &Editor) {
         BackgroundColor(PANEL),
     ))
     .with_children(|p| {
-        label(p, "N Y R A", 18., MINT);
-        label(p, " /  策略编辑器", 15., BRIGHT);
-        label(p, "  ·  ", 14., MUTED);
-        label(
-            p,
-            short(filename(&state.doc.path.to_string_lossy()), 20),
-            14.,
-            MUTED,
-        );
+        p.spawn(Node {
+            flex_grow: 1.,
+            min_width: px(0),
+            height: percent(100),
+            align_items: AlignItems::Center,
+            column_gap: px(10),
+            overflow: Overflow::clip(),
+            ..default()
+        })
+        .observe(super::drag_panel)
+        .with_children(|p| {
+            label(p, "N Y R A", 18., MINT);
+            label(p, "/  策略编辑器", 15., BRIGHT);
+            label(
+                p,
+                short(filename(&state.doc.path.to_string_lossy()), 18),
+                14.,
+                MUTED,
+            );
+        });
         p.spawn((Dirty, Text::new(""), font(12.), TextColor(WARN)));
-        spacer(p);
         button(p, "新建文件", Action::New, false);
         button(p, "打开", Action::Open, false);
         button(p, "重新加载", Action::Reload, false);
         button(p, "保存", Action::Save, false);
         button(p, "保存并应用", Action::Apply, true);
+        button(p, "收起  Esc", Action::Hide, false);
     });
 }
 
@@ -667,10 +678,16 @@ fn inspector(p: &mut ChildSpawnerCommands, state: &Editor, preview: Option<Handl
     });
 }
 
-pub fn draw(commands: &mut Commands, state: &Editor, preview: Option<Handle<Image>>) {
+pub fn draw(
+    commands: &mut Commands,
+    parent: Entity,
+    state: &Editor,
+    preview: Option<Handle<Image>>,
+) {
     commands
         .spawn((
             Root,
+            ChildOf(parent),
             Node {
                 width: percent(100),
                 height: percent(100),

@@ -163,7 +163,7 @@ pub(super) fn setup_overlay(
             BorderFillValue::default()
             --
             Transform::from_xyz(head_position.x, head_position.y, 2.1)
-            Visibility::Visible
+            Visibility::Inherited
             BorderHead
             Children [
                 Mesh2d({asset_value(Mesh::from(Circle::new(2.5)))})
@@ -424,7 +424,7 @@ pub(super) fn sync_notice(
     **head = if banner || initiative {
         Visibility::Hidden
     } else {
-        Visibility::Visible
+        Visibility::Inherited
     };
     for mut visibility in &mut progress_visibility {
         *visibility = if banner {
@@ -534,8 +534,22 @@ pub(super) fn sync_overlay_visibility(
     state: Res<ActiveJobState>,
     presentation: Res<OverlayPresentation>,
     mut window: Single<&mut Window, With<PrimaryWindow>>,
+    mut world_root: Single<&mut Visibility, With<NoticeWorldRoot>>,
+    mut board: Single<&mut Node, With<NoticeUiBoard>>,
 ) {
-    window.visible = *presentation == OverlayPresentation::Banner || state.active_job.is_some();
+    let editing = *presentation == OverlayPresentation::Editor;
+    window.visible =
+        editing || *presentation == OverlayPresentation::Banner || state.active_job.is_some();
+    **world_root = if editing {
+        Visibility::Hidden
+    } else {
+        Visibility::Inherited
+    };
+    board.display = if editing {
+        Display::None
+    } else {
+        Display::Flex
+    };
 }
 
 pub(super) fn sync_icon_placeholder(
@@ -547,7 +561,7 @@ pub(super) fn sync_icon_placeholder(
     *marker.into_inner() = if icon.has_source && images.get(&sprite.image).is_some() {
         Visibility::Hidden
     } else {
-        Visibility::Visible
+        Visibility::Inherited
     };
 }
 
@@ -649,6 +663,9 @@ pub(super) fn sync_overlay_hit_test(
     placement: Res<NoticePlacement>,
     menu: Res<ActionMenu>,
     actions: Res<MenuActions>,
+    presentation: Res<OverlayPresentation>,
+    panel: Res<crate::editor::Panel>,
+    mouse: Res<ButtonInput<MouseButton>>,
     window: Single<(Entity, &Window, &mut CursorOptions), With<PrimaryWindow>>,
     mut window_events: MessageWriter<WindowEvent>,
 ) {
@@ -656,8 +673,8 @@ pub(super) fn sync_overlay_hit_test(
     let cursor = cursor_in_window(window);
     let center = placement.center.unwrap_or(window.resolution.size() * 0.5);
 
-    // Keep picking's mouse position current while the native window passes clicks through.
-    if state.active_job.is_some()
+    let active = state.active_job.is_some() || *presentation != OverlayPresentation::Jobs;
+    if active
         && !cursor_options.hit_test
         && let Some(position) = cursor
     {
@@ -672,7 +689,12 @@ pub(super) fn sync_overlay_hit_test(
             menu_areas(cursor, center, menu.progress, actions.list_height());
         over_notice || over_menu
     });
-    let hit_test = state.active_job.is_some() && (over_overlay || placement.drag_pointer.is_some());
+    let hit_test = if *presentation == OverlayPresentation::Editor {
+        cursor.is_some_and(|point| panel.contains(point))
+            || (cursor_options.hit_test && mouse.pressed(MouseButton::Left))
+    } else {
+        active && (over_overlay || placement.drag_pointer.is_some())
+    };
     if cursor_options.hit_test != hit_test {
         cursor_options.hit_test = hit_test;
     }

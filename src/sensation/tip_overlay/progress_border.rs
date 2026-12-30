@@ -71,8 +71,8 @@ struct PreviousJob {
     ends_at: Option<Duration>,
 }
 
-#[derive(Default)]
-pub(super) struct BorderPlayback {
+#[derive(Resource, Default)]
+pub(crate) struct BorderPlayback {
     previous_job: Option<PreviousJob>,
     draining_since: Option<Duration>,
 }
@@ -86,7 +86,7 @@ pub(super) fn sync_border_playback(
     mut float_light: Single<&mut FloatLight>,
     outgoing_material: Single<&MeshMaterial2d<ColorMaterial>, With<BorderOutgoing>>,
     mut materials: ResMut<Assets<ColorMaterial>>,
-    mut playback: Local<BorderPlayback>,
+    mut playback: ResMut<BorderPlayback>,
 ) {
     let Some(active_job) = state.active_job.as_ref() else {
         if playback.previous_job.take().is_some() {

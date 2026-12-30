@@ -4,10 +4,7 @@ use bevy::{
     asset::RenderAssetUsages,
     prelude::*,
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
-    window::{
-        MonitorSelection, PrimaryWindow, RawHandleWrapper, WindowMode, WindowPosition,
-        WindowResolution,
-    },
+    window::{PrimaryWindow, RawHandleWrapper},
 };
 use xcap::image::RgbaImage;
 
@@ -15,8 +12,6 @@ use xcap::image::RgbaImage;
 pub struct Selection {
     frame: RgbaImage,
     start: Option<Vec2>,
-    position: WindowPosition,
-    resolution: WindowResolution,
 }
 
 #[derive(Component)]
@@ -59,7 +54,6 @@ pub fn preview(editor: &Editor, images: &mut Assets<Image>) -> Option<Handle<Ima
 
 pub fn begin(
     commands: &mut Commands,
-    window: &mut Window,
     handle: &RawHandleWrapper,
     images: &mut Assets<Image>,
 ) -> Result<(), String> {
@@ -72,13 +66,7 @@ pub fn begin(
         frame.height(),
         frame.as_raw().clone(),
     );
-    commands.insert_resource(Selection {
-        frame,
-        start: None,
-        position: window.position,
-        resolution: window.resolution.clone(),
-    });
-    window.mode = WindowMode::BorderlessFullscreen(MonitorSelection::Primary);
+    commands.insert_resource(Selection { frame, start: None });
     commands
         .spawn((
             Root,
@@ -126,7 +114,7 @@ pub fn select(
     mut commands: Commands,
     mut selection: ResMut<Selection>,
     mut editor: ResMut<Editor>,
-    mut window: Single<&mut Window, With<PrimaryWindow>>,
+    window: Single<&Window, With<PrimaryWindow>>,
     mut outline: Single<&mut Node, With<Outline>>,
     mouse: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -163,9 +151,6 @@ pub fn select(
             Err(error) => editor.fail(error),
         }
     }
-    window.mode = WindowMode::Windowed;
-    window.position = selection.position;
-    window.resolution = selection.resolution.clone();
     commands.remove_resource::<Selection>();
     editor.redraw = true;
 }

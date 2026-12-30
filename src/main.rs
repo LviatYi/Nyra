@@ -85,7 +85,6 @@ fn launch() -> Result<(), String> {
     let mut args = raw_args.into_iter();
     let mut project_path = None;
     let mut edit = false;
-    let mut apply = false;
     let mut selected = 0;
     let mut script = None;
     let mut strategy = None;
@@ -94,8 +93,6 @@ fn launch() -> Result<(), String> {
     while let Some(arg) = args.next() {
         if arg == "--edit" {
             edit = true;
-        } else if arg == "--apply" {
-            apply = true;
         } else if let Some(index) = arg.to_str().and_then(|s| s.strip_prefix("--select=")) {
             selected = index
                 .parse::<usize>()
@@ -147,28 +144,28 @@ fn launch() -> Result<(), String> {
             entry.display()
         ));
     }
-    if edit || apply {
-        if edit && apply || script.is_some() || strategy.is_some() || watch.is_some() {
-            return Err("Editor mode requires a strategy file without run or watch options".into());
-        }
-        configure_render_environment();
-        if edit {
-            return editor::run(&entry, selected, debug, None);
-        }
+    if edit && (script.is_some() || strategy.is_some() || watch.is_some()) {
+        return Err("Editor mode requires a strategy file without run or watch options".into());
     }
     let base_dir = entry.parent().ok_or("Expected a project file")?;
     let impressions = perception::ImpressionStore::open(base_dir.join(".nyra-impressions.json"));
+    if edit {
+        let editor = editor::Editor::load(&entry, selected)?;
+        return run(
+            Jobs { jobs: Vec::new() },
+            None,
+            impressions,
+            editor::Entry(entry, debug),
+            Some(editor),
+        );
+    }
     let standalone = script.is_some();
     if standalone && watch.is_some() {
         return Err("--watch-seconds requires a strategy project".into());
     }
     let interactive = !standalone && (strategy.is_none() || watch.is_some());
     let (mut runner, jobs) =
-        match ReactionRunner::new(&entry, script, impressions.clone(), interactive, debug) {
-            Ok(ready) => ready,
-            Err(error) if apply => return editor::run(&entry, 0, debug, Some(error)),
-            Err(error) => return Err(error),
-        };
+        ReactionRunner::new(&entry, script, impressions.clone(), interactive, debug)?;
     if standalone {
         return run_once(&mut runner, "standalone");
     }
@@ -182,8 +179,13 @@ fn launch() -> Result<(), String> {
         watch_tip_text(&mut runner, &jobs, duration)?;
         return runner.shutdown();
     }
-    configure_render_environment();
-    run(jobs, runner, impressions, editor::Entry(entry, debug))
+    run(
+        jobs,
+        Some(runner),
+        impressions,
+        editor::Entry(entry, debug),
+        None,
+    )
 }
 
 fn watch_tip_text(
@@ -295,10 +297,12 @@ fn configure_render_environment() {
 
 fn run(
     config: Jobs,
-    runner: ReactionRunner,
+    runner: Option<ReactionRunner>,
     impressions: perception::ImpressionStore,
     entry: editor::Entry,
+    editor: Option<editor::Editor>,
 ) -> Result<(), String> {
+    configure_render_environment();
     let menu_actions = sensation::tip_overlay::MenuActions::default();
     let (screen_width, screen_height) = primary_screen_size();
     let mut assets = AssetPlugin::default();
@@ -309,16 +313,17 @@ fn run(
         assets.file_path = asset_dir.to_string_lossy().into_owned();
     }
     let mut app = App::new();
+    if let Some(runner) = runner {
+        app.insert_resource(runner);
+    }
+    if let Some(editor) = editor {
+        app.insert_resource(editor)
+            .insert_resource(sensation::tip_overlay::OverlayPresentation::Editor);
+    }
     app.insert_resource(ClearColor(Color::NONE))
         .insert_resource(JobConfig(config))
-        .insert_resource(runner)
         .insert_resource(menu_actions)
         .insert_resource(entry)
-        .add_message::<editor::Request>()
-        .add_systems(
-            Update,
-            editor::enter.after(sensation::tip_overlay::MenuProcessing),
-        )
         .add_plugins(
             DefaultPlugins
                 .set(assets)
@@ -331,13 +336,15 @@ fn run(
                     ..default()
                 })
                 .set(WindowPlugin {
+                    close_when_requested: false,
                     primary_cursor_options: Some(CursorOptions {
                         hit_test: false,
                         ..default()
                     }),
                     primary_window: Some(Window {
                         title: String::new(),
-                        resolution: WindowResolution::new(screen_width, screen_height),
+                        resolution: WindowResolution::new(screen_width, screen_height)
+                            .with_scale_factor_override(1.0),
                         mode: WindowMode::Windowed,
                         position: WindowPosition::At(IVec2::ZERO),
                         decorations: false,

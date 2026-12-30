@@ -8,6 +8,7 @@ mod text_scroll;
 mod view;
 
 pub(crate) use menu::MenuActions;
+pub(crate) use progress_border::BorderPlayback;
 
 use crate::controller::JobProcessing;
 use crate::sensation::tip_overlay::menu::ActionMenu;
@@ -28,6 +29,11 @@ pub(crate) enum OverlayPresentation {
     #[default]
     Jobs,
     Banner,
+    Editor,
+}
+
+pub(crate) fn showing_tip(mode: Res<OverlayPresentation>) -> bool {
+    *mode != OverlayPresentation::Editor
 }
 
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -36,6 +42,7 @@ pub(crate) struct MenuProcessing;
 pub(super) fn configure(app: &mut App) {
     app.init_resource::<OverlayPresentation>()
         .init_resource::<ActionMenu>()
+        .init_resource::<BorderPlayback>()
         .init_resource::<MenuActions>()
         .add_systems(
             PreUpdate,
@@ -47,7 +54,6 @@ pub(super) fn configure(app: &mut App) {
                 (
                     sync_notice.after(MenuProcessing),
                     sync_tip_subtitle,
-                    sync_overlay_visibility,
                     sync_countdown_text,
                     sync_icon_placeholder,
                     animate_text_scroll,
@@ -58,7 +64,6 @@ pub(super) fn configure(app: &mut App) {
                 (
                     sync_overlay_position,
                     menu::update_menu.in_set(MenuProcessing),
-                    sync_overlay_hit_test,
                 )
                     .chain()
                     .after(JobProcessing)
@@ -71,6 +76,15 @@ pub(super) fn configure(app: &mut App) {
                     .chain()
                     .after(JobProcessing)
                     .run_if(resource_exists::<NoticePlacement>),
-            ),
+            )
+                .run_if(showing_tip)
+                .before(crate::editor::EditorProcessing),
+        )
+        .add_systems(
+            Update,
+            (sync_overlay_visibility, sync_overlay_hit_test)
+                .chain()
+                .after(crate::editor::EditorProcessing)
+                .run_if(resource_exists::<NoticePlacement>),
         );
 }

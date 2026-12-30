@@ -5,32 +5,30 @@ mod ui;
 
 use self::{
     platform::{FileKind, hwnd, pick},
-    state::{Command as Action, Editor, Field, set_field},
+    state::{Command as Action, Field, set_field},
 };
 use crate::{
-    controller::ActiveJobState,
-    reaction::{DebugOptions, ReactionRunner},
+    controller::{ActiveJobState, JobManager, JobProcessing},
+    job::{JobConfig, Jobs},
+    perception::ImpressionStore,
+    reaction::{DebugOptions, GlobalHotkeys, ReactionRunner},
+    sensation::tip_overlay::{BorderPlayback, OverlayPresentation},
     strategy::StepAction,
 };
 use bevy::{
     app::AppExit,
     ecs::system::NonSendMarker,
     input::mouse::{MouseScrollUnit, MouseWheel},
+    input_focus::InputFocus,
     prelude::*,
-    render::{
-        RenderPlugin,
-        settings::{Backends, WgpuSettings},
-    },
     text::EditableText,
     ui::CalculatedClip,
-    window::{
-        PrimaryWindow, RawHandleWrapper, WindowCloseRequested, WindowResizeConstraints,
-        WindowResolution,
-    },
+    window::{PrimaryWindow, RawHandleWrapper, WindowCloseRequested},
 };
+pub(crate) use state::Editor;
 use std::{
-    path::{Path, PathBuf},
-    process::Command,
+    path::PathBuf,
+    thread::{self, JoinHandle},
 };
 use windows_sys::Win32::Foundation::HWND;
 
@@ -41,126 +39,258 @@ pub struct Entry(pub PathBuf, pub DebugOptions);
 pub enum Request {
     New,
     Current,
+    Resume,
     Open,
 }
 
-fn launch(path: &Path, index: Option<usize>, debug: DebugOptions) -> Result<(), String> {
-    let mut command = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
-    if let Some(i) = index {
-        command.arg("--edit").arg(format!("--select={i}"));
-    } else {
-        command.arg("--apply");
-    }
-    if let Some(inspector) = debug.inspector {
-        command.arg(inspector);
-    } else if debug.trace {
-        command.arg("--trace");
-    }
-    command
-        .arg(path)
-        .spawn()
-        .map_err(|e| format!("启动 Nyra 失败 · {e}"))?;
-    Ok(())
+#[derive(SystemSet, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct EditorProcessing;
+
+#[derive(Component)]
+struct Workspace;
+
+#[derive(Resource, Default)]
+pub(crate) struct Panel {
+    bounds: Rect,
+    position: Option<Vec2>,
+    capturing: bool,
 }
 
-pub fn enter(
+impl Panel {
+    pub fn contains(&self, point: Vec2) -> bool {
+        self.capturing || self.bounds.contains(point)
+    }
+}
+
+fn drag_panel(event: On<PointerDrag>, mut panel: ResMut<Panel>) {
+    if event.button == PointerButton::Primary {
+        panel.position = Some(panel.bounds.min + event.delta);
+    }
+}
+
+fn setup(mut commands: Commands) {
+    commands.spawn((
+        Workspace,
+        GlobalZIndex(100),
+        Node {
+            display: Display::None,
+            position_type: PositionType::Absolute,
+            overflow: Overflow::clip(),
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(12)),
+            ..default()
+        },
+        BackgroundColor(Color::srgb_u8(15, 19, 26)),
+        BorderColor::all(Color::srgb_u8(60, 87, 94)),
+    ));
+}
+
+fn layout(
+    window: Single<&Window, With<PrimaryWindow>>,
+    mut node: Single<&mut Node, With<Workspace>>,
+    mut panel: ResMut<Panel>,
+    mode: Res<OverlayPresentation>,
+    selection: Option<Res<capture::Selection>>,
+) {
+    panel.capturing = selection.is_some();
+    if *mode != OverlayPresentation::Editor || panel.capturing {
+        node.display = Display::None;
+        return;
+    }
+    let canvas = window.resolution.size();
+    let size = canvas.min(Vec2::new(1180., 780.));
+    let free = canvas - size;
+    let position = panel.position.unwrap_or(free * 0.5).clamp(Vec2::ZERO, free);
+    panel.bounds = Rect::from_corners(position, position + size);
+    node.display = Display::Flex;
+    node.left = px(position.x);
+    node.top = px(position.y);
+    node.width = px(size.x);
+    node.height = px(size.y);
+}
+
+fn editing(mode: Res<OverlayPresentation>) -> bool {
+    *mode == OverlayPresentation::Editor
+}
+
+pub(crate) fn configure(app: &mut App) {
+    app.init_resource::<Panel>()
+        .add_message::<Request>()
+        .add_message::<Action>()
+        .add_systems(Startup, setup)
+        .add_systems(
+            Update,
+            (
+                close_app,
+                enter.run_if(crate::sensation::tip_overlay::showing_tip),
+                (interact, process, render)
+                    .chain()
+                    .run_if(editing)
+                    .run_if(not(resource_exists::<capture::Selection>))
+                    .run_if(not(resource_exists::<Reload>)),
+                capture::select.run_if(resource_exists::<capture::Selection>),
+                finish_reload.run_if(resource_exists::<Reload>),
+                ui::feedback.run_if(editing),
+                layout,
+            )
+                .chain()
+                .after(JobProcessing)
+                .in_set(EditorProcessing),
+        );
+}
+
+fn modified(editor: Option<&Editor>, inputs: &Query<(&ui::Input, &EditableText)>) -> bool {
+    editor.is_some_and(|e| e.dirty)
+        || inputs
+            .iter()
+            .any(|(field, text)| field.1 != text.value().to_string())
+}
+
+fn close_app(
     _main_thread: NonSendMarker,
+    mut close: MessageReader<WindowCloseRequested>,
+    mut exit: MessageWriter<AppExit>,
+    selection: Option<Res<capture::Selection>>,
+    editor: Option<Res<Editor>>,
+    inputs: Query<(&ui::Input, &EditableText)>,
+    window: Single<&RawHandleWrapper, With<PrimaryWindow>>,
+) {
+    if close.read().last().is_some()
+        && selection.is_none()
+        && (!modified(editor.as_deref(), &inputs)
+            || platform::confirm(hwnd(&window), "放弃未保存的修改并退出 Nyra？"))
+    {
+        exit.write(AppExit::Success);
+    }
+}
+
+fn enter(
+    _main_thread: NonSendMarker,
+    mut commands: Commands,
     mut requests: MessageReader<Request>,
     state: Res<ActiveJobState>,
     entry: Res<Entry>,
-    runner: Res<ReactionRunner>,
+    runner: Option<Res<ReactionRunner>>,
+    editor: Option<Res<Editor>>,
+    inputs: Query<(&ui::Input, &EditableText)>,
     window: Single<&RawHandleWrapper, With<PrimaryWindow>>,
-    mut exit: MessageWriter<AppExit>,
+    mut hotkeys: NonSendMut<GlobalHotkeys>,
+    mut mode: ResMut<OverlayPresentation>,
 ) {
     let Some(request) = requests.read().last() else {
         return;
     };
     let owner = hwnd(&window);
-    if runner.is_busy() {
+    if let Err(error) = hotkeys.set_active(&[]) {
+        platform::error(owner, &error.to_string());
+        return;
+    }
+    if runner.as_ref().is_some_and(|r| r.is_busy()) {
         platform::error(owner, "正在执行步骤，请等待本轮结束后再编辑");
         return;
     }
-    let result = (|| {
+    let resume = matches!(request, Request::Resume) && editor.is_some();
+    if !resume {
         let base = entry.0.parent().unwrap();
         let (path, index) = match request {
-            Request::Current => (entry.0.clone(), state.current_index().unwrap_or(0)),
+            Request::Current | Request::Resume => {
+                (entry.0.clone(), state.current_index().unwrap_or(0))
+            }
             Request::New | Request::Open => {
                 let kind = if matches!(request, Request::New) {
                     FileKind::New
                 } else {
                     FileKind::Open
                 };
-                let Some(path) = pick(owner, base, kind)? else {
-                    return Ok(());
-                };
-                (path, 0)
+                match pick(owner, base, kind) {
+                    Ok(Some(path)) => (path, 0),
+                    Ok(None) => return,
+                    Err(error) => return platform::error(owner, &error),
+                }
             }
         };
-        Editor::load(&path, index)?;
-        launch(&path, Some(index), entry.1)?;
-        exit.write(AppExit::Success);
-        Ok::<_, String>(())
-    })();
-    if let Err(e) = result {
-        platform::error(owner, &e);
+        if modified(editor.as_deref(), &inputs)
+            && !platform::confirm(owner, "放弃已收起的未保存草稿，打开其他策略？")
+        {
+            return;
+        }
+        match Editor::load(&path, index) {
+            Ok(editor) => commands.insert_resource(editor),
+            Err(error) => return platform::error(owner, &error),
+        }
+    }
+    if let Some(runner) = runner {
+        runner.updates.lock().unwrap().paused = true;
+    }
+    *mode = OverlayPresentation::Editor;
+}
+
+fn hide(mode: &mut OverlayPresentation, runner: Option<&ReactionRunner>, focus: &mut InputFocus) {
+    focus.clear();
+    if let Some(runner) = runner {
+        runner.updates.lock().unwrap().paused = false;
+        *mode = OverlayPresentation::Jobs;
+    } else {
+        *mode = OverlayPresentation::Banner;
     }
 }
 
-pub fn run(
-    path: &Path,
-    index: usize,
-    debug: DebugOptions,
-    failure: Option<String>,
-) -> Result<(), String> {
-    let mut state = Editor::load(path, index)?;
-    if let Some(error) = failure {
-        platform::error(std::ptr::null_mut(), &error);
-        state.fail(error);
+#[derive(Resource)]
+struct Reload {
+    path: PathBuf,
+    task: JoinHandle<Result<(ReactionRunner, Jobs, ImpressionStore), String>>,
+}
+
+fn start_reload(world: &mut World) {
+    let path = world.resource::<Editor>().doc.path.clone();
+    let entry = world.resource::<Entry>();
+    let debug = entry.1;
+    let base = path.parent().unwrap().to_owned();
+    let shared = (entry.0.parent() == Some(base.as_path()))
+        .then(|| world.resource::<ImpressionStore>().clone());
+    let previous = world.remove_resource::<ReactionRunner>();
+    let target = path.clone();
+    let task = thread::spawn(move || {
+        if let Some(mut runner) = previous {
+            runner.shutdown()?;
+        }
+        let store =
+            shared.unwrap_or_else(|| ImpressionStore::open(base.join(".nyra-impressions.json")));
+        let (runner, jobs) = ReactionRunner::new(&target, None, store.clone(), true, debug)?;
+        Ok((runner, jobs, store))
+    });
+    world.insert_resource(Reload { path, task });
+}
+
+fn finish_reload(world: &mut World) {
+    if !world.resource::<Reload>().task.is_finished() {
+        return;
     }
-    App::new()
-        .insert_resource(state)
-        .insert_resource(Entry(path.to_owned(), debug))
-        .insert_resource(ClearColor(Color::srgb_u8(15, 19, 26)))
-        .add_plugins(
-            DefaultPlugins
-                .set(RenderPlugin {
-                    render_creation: WgpuSettings {
-                        backends: Some(Backends::DX12),
-                        ..default()
-                    }
-                    .into(),
-                    ..default()
-                })
-                .set(WindowPlugin {
-                    primary_window: Some(Window {
-                        title: "Nyra  /  策略编辑器".into(),
-                        resolution: WindowResolution::new(1180, 780),
-                        resize_constraints: WindowResizeConstraints {
-                            min_width: 960.,
-                            min_height: 560.,
-                            ..default()
-                        },
-                        ..default()
-                    }),
-                    close_when_requested: false,
-                    ..default()
-                }),
-        )
-        .add_systems(Startup, |mut commands: Commands| {
-            commands.spawn(Camera2d);
-        })
-        .add_systems(
-            Update,
-            (
-                capture::select.run_if(resource_exists::<capture::Selection>),
-                (interact, process, render, ui::feedback)
-                    .chain()
-                    .run_if(not(resource_exists::<capture::Selection>)),
-            ),
-        )
-        .add_message::<Action>()
-        .run();
-    Ok(())
+    let reload = world.remove_resource::<Reload>().unwrap();
+    world.insert_resource(JobManager::default());
+    world.insert_resource(ActiveJobState::default());
+    world.insert_resource(BorderPlayback::default());
+    match reload
+        .task
+        .join()
+        .unwrap_or_else(|_| Err("策略加载线程异常结束".into()))
+    {
+        Ok((runner, jobs, store)) => {
+            world.resource_mut::<Entry>().0 = reload.path;
+            world.insert_resource(store);
+            world.insert_resource(JobConfig(jobs));
+            world.insert_resource(runner);
+            world.resource_mut::<InputFocus>().clear();
+            world.resource_mut::<Editor>().feedback("已应用");
+            world.insert_resource(OverlayPresentation::Jobs);
+        }
+        Err(error) => {
+            world.insert_resource(JobConfig(Jobs { jobs: Vec::new() }));
+            world
+                .resource_mut::<Editor>()
+                .fail(format!("策略已停止，应用失败 · {error}"));
+        }
+    }
 }
 
 fn render(
@@ -168,6 +298,7 @@ fn render(
     mut editor: ResMut<Editor>,
     mut images: ResMut<Assets<Image>>,
     roots: Query<Entity, With<ui::Root>>,
+    workspace: Single<Entity, With<Workspace>>,
 ) {
     if !editor.redraw {
         return;
@@ -176,7 +307,7 @@ fn render(
         commands.entity(root).despawn();
     }
     let preview = capture::preview(&editor, &mut images);
-    ui::draw(&mut commands, &editor, preview);
+    ui::draw(&mut commands, *workspace, &editor, preview);
     editor.redraw = false;
 }
 
@@ -216,6 +347,10 @@ fn interact(
     }
     if !window.focused || keys.just_pressed(KeyCode::Escape) {
         *gesture = Gesture::default();
+        if keys.just_pressed(KeyCode::Escape) {
+            actions.write(Action::Hide);
+            return;
+        }
     }
     let pos = window
         .physical_cursor_position()
@@ -322,12 +457,7 @@ fn interact(
     }
 }
 
-fn execute(
-    editor: &mut Editor,
-    action: Action,
-    owner: HWND,
-    debug: DebugOptions,
-) -> Result<bool, String> {
+fn execute(editor: &mut Editor, action: Action, owner: HWND) -> Result<(), String> {
     let index = editor.selected;
     match action {
         Action::New | Action::Open => {
@@ -350,10 +480,6 @@ fn execute(
         Action::Save | Action::Apply => {
             editor.save()?;
             editor.feedback("已保存");
-            if action == Action::Apply {
-                launch(&editor.doc.path, None, debug)?;
-                return Ok(true);
-            }
         }
         Action::ChooseImage | Action::ChooseScript => {
             let (kind, field) = if action == Action::ChooseImage {
@@ -380,28 +506,30 @@ fn execute(
             editor.feedback("就绪");
         }
     }
-    Ok(false)
+    Ok(())
 }
 
 fn process(
     _main_thread: NonSendMarker,
     mut commands: Commands,
     mut state: ResMut<Editor>,
-    entry: Res<Entry>,
-    mut window: Single<(&mut Window, &RawHandleWrapper), With<PrimaryWindow>>,
+    runner: Option<Res<ReactionRunner>>,
+    mut mode: ResMut<OverlayPresentation>,
+    mut focus: ResMut<InputFocus>,
+    window: Single<&RawHandleWrapper, With<PrimaryWindow>>,
     inputs: Query<(&ui::Input, &EditableText)>,
     roots: Query<Entity, With<ui::Root>>,
     mut actions: MessageReader<Action>,
-    mut close: MessageReader<WindowCloseRequested>,
-    mut exit: MessageWriter<AppExit>,
     mut images: ResMut<Assets<Image>>,
 ) {
-    let closing = close.read().next().is_some();
-    let action = actions.read().last().copied();
-    if !closing && action.is_none() {
+    let Some(action) = actions.read().last().copied() else {
+        return;
+    };
+    if action == Action::Hide {
+        hide(&mut mode, runner.as_deref(), &mut focus);
         return;
     }
-    let owner = hwnd(window.1);
+    let owner = hwnd(&window);
     let changes = inputs
         .iter()
         .filter_map(|(field, text)| {
@@ -409,18 +537,13 @@ fn process(
             (field.1 != value).then_some((field.0, value))
         })
         .collect::<Vec<_>>();
-    let discard = closing || matches!(action, Some(Action::New | Action::Open | Action::Reload));
+    let discard = matches!(action, Action::New | Action::Open | Action::Reload);
     if discard
         && (state.dirty || !changes.is_empty())
         && !platform::confirm(owner, "放弃未保存的修改？")
     {
         return;
     }
-    if closing {
-        exit.write(AppExit::Success);
-        return;
-    }
-    let action = action.unwrap();
     if !discard && !changes.is_empty() && action != Action::Delete {
         let mut draft = state.strategy().clone();
         for (field, value) in changes {
@@ -433,8 +556,8 @@ fn process(
         state.dirty = true;
     }
     if action == Action::Capture {
-        let (window, handle) = &mut *window;
-        match capture::begin(&mut commands, window, handle, &mut images) {
+        focus.clear();
+        match capture::begin(&mut commands, &window, &mut images) {
             Ok(()) => {
                 for root in &roots {
                     commands.entity(root).despawn();
@@ -445,11 +568,14 @@ fn process(
         }
         return;
     }
-    match execute(&mut state, action, owner, entry.1) {
-        Ok(true) => {
-            exit.write(AppExit::Success);
+    match execute(&mut state, action, owner) {
+        Ok(()) if action == Action::Apply => {
+            focus.clear();
+            state.status = "正在应用策略…".into();
+            state.redraw = true;
+            commands.queue(start_reload);
         }
-        Ok(false) => state.redraw = true,
+        Ok(()) => state.redraw = true,
         Err(e) => state.fail(e),
     }
 }

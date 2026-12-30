@@ -65,6 +65,7 @@ pub(crate) enum Signal {
 
 #[derive(Default)]
 pub(crate) struct Updates {
+    pub(crate) paused: bool,
     pub(crate) hidden: BTreeSet<usize>,
     pub(crate) eligible: BTreeSet<usize>,
     pub(crate) tip_text: HashMap<usize, String>,
@@ -303,6 +304,15 @@ impl EventSource {
                             ) {
                                 break;
                             }
+                            if updates.lock().unwrap().paused {
+                                if !matches!(
+                                    stopped.recv_timeout(Duration::from_millis(50)),
+                                    Err(mpsc::RecvTimeoutError::Timeout)
+                                ) {
+                                    break;
+                                }
+                                continue;
+                            }
                             watches[index].poll(&updates);
                             if matches!(watches[index].probe, Probe::Delay) {
                                 watches.swap_remove(index);
@@ -318,6 +328,9 @@ impl EventSource {
     pub(crate) fn next(&mut self, updates: &Mutex<Updates>) -> Option<(usize, Signal)> {
         let now = Instant::now();
         let mut updates = updates.lock().unwrap();
+        if updates.paused {
+            return None;
+        }
         for timer in &mut self.timers {
             if now < timer.due
                 || updates.pending.iter().any(|(index, signal)| {

@@ -56,7 +56,12 @@ impl Plugin for ReactionPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(PreUpdate, poll_hotkeys).add_systems(
             Update,
-            update_runner.after(JobProcessing).after(MenuProcessing),
+            update_runner
+                .after(JobProcessing)
+                .after(MenuProcessing)
+                .after(crate::editor::EditorProcessing)
+                .run_if(resource_exists::<ReactionRunner>)
+                .run_if(crate::sensation::tip_overlay::showing_tip),
         );
     }
 }

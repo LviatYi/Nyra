@@ -31,6 +31,12 @@ pub(crate) struct MenuActions(Vec<MenuAction>);
 impl Default for MenuActions {
     fn default() -> Self {
         let mut actions = Self(Vec::new());
+        actions.add(
+            "R",
+            "继续编辑",
+            HotKey::new(None, Code::KeyR),
+            Request::Resume,
+        );
         actions.add("N", "新建策略", HotKey::new(None, Code::KeyN), Request::New);
         actions.add(
             "E",
@@ -184,6 +190,7 @@ pub(super) fn menu_areas(
 pub(super) fn update_menu(
     time: Res<Time>,
     state: Res<ActiveJobState>,
+    presentation: Res<super::OverlayPresentation>,
     jobs: Res<JobConfig>,
     actions: Res<MenuActions>,
     mut requests: MessageWriter<Request>,
@@ -208,7 +215,7 @@ pub(super) fn update_menu(
         over_notice || over_menu
     });
     let hovering = over_notice || over_menu;
-    let active = state.active_job.is_some();
+    let active = state.active_job.is_some() || *presentation == super::OverlayPresentation::Banner;
     let escape_down = escape_is_down();
     let dismiss_with_escape = escape_down && !*escape_was_down;
     *escape_was_down = escape_down;

@@ -1,10 +1,10 @@
 pub(crate) mod events;
 mod job_manager;
 
-pub(crate) use job_manager::ActiveJobState;
+pub(crate) use job_manager::{ActiveJobState, JobManager};
 
 use bevy::prelude::*;
-use job_manager::{JobManager, apply_updates, process_jobs};
+use job_manager::{apply_updates, process_jobs};
 
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct JobProcessing;
@@ -17,7 +17,11 @@ impl Plugin for ControllerPlugin {
             .init_resource::<JobManager>()
             .add_systems(
                 Update,
-                (apply_updates, process_jobs).chain().in_set(JobProcessing),
+                (apply_updates, process_jobs)
+                    .chain()
+                    .in_set(JobProcessing)
+                    .run_if(resource_exists::<crate::reaction::ReactionRunner>)
+                    .run_if(crate::sensation::tip_overlay::showing_tip),
             );
     }
 }

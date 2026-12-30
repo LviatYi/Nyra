@@ -140,6 +140,7 @@ pub enum Command {
     Reload,
     Save,
     Apply,
+    Hide,
     Append,
     Select(usize),
     Settings,

@@ -82,7 +82,7 @@ pub(super) fn animate_float_light(
         *mesh = float_light_mesh(reveal);
     }
     *visibility = if reveal > 0.0 {
-        Visibility::Visible
+        Visibility::Inherited
     } else {
         Visibility::Hidden
     };
