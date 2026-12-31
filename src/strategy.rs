@@ -392,17 +392,17 @@ impl Task {
                 return Err("提示文本不能为空".into());
             }
         }
-        for (hook, script) in [
-            (Hook::OnStart, self.on_start),
-            (Hook::OnSelected, self.on_selected),
-            (Hook::OnCompleted, self.on_completed),
-            (Hook::OnFailed, self.on_failed),
-            (Hook::OnStop, self.on_stop),
-        ] {
-            if let Some(script) = script {
-                callbacks.insert(hook, bind(script)?);
-            }
-        }
+        // for (hook, script) in [
+        //     (Hook::OnStart, self.on_start),
+        //     (Hook::OnSelected, self.on_selected),
+        //     (Hook::OnCompleted, self.on_completed),
+        //     (Hook::OnFailed, self.on_failed),
+        //     (Hook::OnStop, self.on_stop),
+        // ] {
+        //     if let Some(script) = script {
+        //         callbacks.insert(hook, bind(script)?);
+        //     }
+        // }
         let enabled = self.reaction.is_some();
         let reaction = self.reaction.unwrap_or_default();
         let steps = Step::compile(reaction.steps, exists, &mut bind)?;

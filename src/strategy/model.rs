@@ -212,16 +212,16 @@ pub(crate) struct Task {
     pub tip: Option<Presentation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reaction: Option<Reaction>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub on_start: Option<Script>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub on_selected: Option<Script>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub on_completed: Option<Script>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub on_failed: Option<Script>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub on_stop: Option<Script>,
+    // #[serde(skip_serializing_if = "Option::is_none")]
+    // pub on_start: Option<Script>,
+    // #[serde(skip_serializing_if = "Option::is_none")]
+    // pub on_selected: Option<Script>,
+    // #[serde(skip_serializing_if = "Option::is_none")]
+    // pub on_completed: Option<Script>,
+    // #[serde(skip_serializing_if = "Option::is_none")]
+    // pub on_failed: Option<Script>,
+    // #[serde(skip_serializing_if = "Option::is_none")]
+    // pub on_stop: Option<Script>,
 }
 
 // pub const EMPTY_TASK: Task = Task {
@@ -250,11 +250,11 @@ impl Task {
             },
             tip: Some(Presentation::default()),
             reaction: None,
-            on_start: None,
-            on_selected: None,
-            on_completed: None,
-            on_failed: None,
-            on_stop: None,
+            // on_start: None,
+            // on_selected: None,
+            // on_completed: None,
+            // on_failed: None,
+            // on_stop: None,
         }
     }
 }
