@@ -3,7 +3,6 @@ use crate::{
     reaction::sdk_types::{ClickRepeatOption, ScreenPoint, UiCondition},
 };
 use serde::{Deserialize, Serialize};
-use std::string::ToString;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -180,8 +179,8 @@ pub(crate) enum StepAction {
 pub(crate) enum RunOn {
     #[default]
     Manual,
-    Enter,
-    Active,
+    AutoEnter,
+    AutoRepeat,
     Leave,
 }
 

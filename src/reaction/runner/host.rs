@@ -149,7 +149,7 @@ impl Runtime<'_> {
                 self.pulse(index);
                 self.render(index)??;
                 if self.interactive
-                    && self.registry.entries[index].on == crate::strategy::RunOn::Enter
+                    && self.registry.entries[index].on == crate::strategy::RunOn::AutoEnter
                 {
                     self.automatic.push_back(index);
                 }

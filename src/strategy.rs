@@ -122,7 +122,7 @@ impl Project {
             let mut task = Task::new("standalone".into());
             task.tip = None;
             task.reaction = Some(Reaction {
-                on: RunOn::Enter,
+                on: RunOn::AutoEnter,
                 steps: vec![Step {
                     id: "main".into(),
                     action: StepAction::Script {
@@ -409,10 +409,10 @@ impl Task {
         if enabled && steps.is_empty() {
             return Err("请添加执行步骤或关闭策略执行".into());
         }
-        if reaction.on == RunOn::Active && !reaction.repeat_ms.is_some_and(valid_period) {
+        if reaction.on == RunOn::AutoRepeat && !reaction.repeat_ms.is_some_and(valid_period) {
             return Err("持续执行需要至少 10ms 的重复周期".into());
         }
-        if matches!(reaction.on, RunOn::Leave | RunOn::Active) && rule.is_none() {
+        if matches!(reaction.on, RunOn::Leave | RunOn::AutoRepeat) && rule.is_none() {
             return Err("持续与离开事件仅适用于条件触发".into());
         }
         let (key, global) = match &self.trigger {

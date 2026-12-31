@@ -406,11 +406,11 @@ pub(super) fn properties(p: &mut ChildSpawnerCommands, state: &Editor) {
             row(p, |p| {
                 for (on, label) in [
                     (RunOn::Manual, "手动"),
-                    (RunOn::Enter, "触发时"),
-                    (RunOn::Active, "持续"),
+                    (RunOn::AutoEnter, "触发时"),
+                    (RunOn::AutoRepeat, "持续"),
                     (RunOn::Leave, "离开时"),
                 ] {
-                    if matches!(on, RunOn::Active | RunOn::Leave)
+                    if matches!(on, RunOn::AutoRepeat | RunOn::Leave)
                         && !matches!(task.trigger, Trigger::Condition { .. })
                     {
                         continue;
@@ -433,7 +433,7 @@ pub(super) fn properties(p: &mut ChildSpawnerCommands, state: &Editor) {
             } else {
                 label(p, "该任务会自动执行操作", 13., WARN);
             }
-            if reaction.on == RunOn::Active {
+            if reaction.on == RunOn::AutoRepeat {
                 field(
                     p,
                     Field::Repeat,

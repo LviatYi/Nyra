@@ -52,7 +52,7 @@ impl Activation {
         if matched {
             self.triggered_at = Some(self.captured_at);
             self.last_enter = Some(Instant::now());
-            Some(RunOn::Enter)
+            Some(RunOn::AutoEnter)
         } else {
             Some(RunOn::Leave)
         }
@@ -163,13 +163,13 @@ impl Runtime<'_> {
             }
             Signal::Interval | Signal::Delay => {
                 self.pulse(i);
-                Some(RunOn::Enter)
+                Some(RunOn::AutoEnter)
             }
             Signal::Samples(samples) => match self.sample(i, samples)? {
                 None => return Ok(()),
                 event => event,
             },
-            Signal::Repeat => Some(RunOn::Active),
+            Signal::Repeat => Some(RunOn::AutoRepeat),
             Signal::Refresh => None,
         };
         if let Some(event) = event {
@@ -179,7 +179,7 @@ impl Runtime<'_> {
             if self.host.debug.trace {
                 eprintln!("[Task {}] {event:?} priority={}", task.id, task.priority);
             }
-            if on == RunOn::Active {
+            if on == RunOn::AutoRepeat {
                 self.source.clocks[i].repeat = task
                     .repeat_ms
                     .filter(|_| event != RunOn::Leave)
@@ -195,13 +195,13 @@ impl Runtime<'_> {
                     self.show(i, false);
                 }
             }
-            if (event == on || (event == RunOn::Enter && on == RunOn::Active))
-                && (event != RunOn::Active || self.activations[i].known)
+            if (event == on || (event == RunOn::AutoEnter && on == RunOn::AutoRepeat))
+                && (event != RunOn::AutoRepeat || self.activations[i].known)
                 && !self.automatic.contains(&i)
             {
                 self.automatic.push_back(i);
             }
-            if event == RunOn::Enter && !interval {
+            if event == RunOn::AutoEnter && !interval {
                 self.update_tip(i)?;
                 self.show(i, true);
                 return Ok(());

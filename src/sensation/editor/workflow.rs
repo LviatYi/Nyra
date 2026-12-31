@@ -352,7 +352,7 @@ impl Editor {
                 if on != RunOn::Manual {
                     r.key = None;
                 }
-                r.repeat_ms = (on == RunOn::Active).then(|| r.repeat_ms.unwrap_or(1000));
+                r.repeat_ms = (on == RunOn::AutoRepeat).then(|| r.repeat_ms.unwrap_or(1000));
             }
         }
         if !matches!(

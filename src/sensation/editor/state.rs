@@ -482,7 +482,7 @@ impl Editor {
                     },
                 };
                 if let Some(r) = &mut s.reaction {
-                    if mode == Mode::Hotkey || matches!(r.on, RunOn::Active | RunOn::Leave) {
+                    if mode == Mode::Hotkey || matches!(r.on, RunOn::AutoRepeat | RunOn::Leave) {
                         r.on = RunOn::Manual;
                         r.repeat_ms = None;
                     }
