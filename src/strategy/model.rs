@@ -3,6 +3,7 @@ use crate::{
     reaction::sdk_types::{ClickRepeatOption, ScreenPoint, UiCondition},
 };
 use serde::{Deserialize, Serialize};
+use std::string::ToString;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -21,11 +22,10 @@ pub(crate) enum TipText {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) enum Lifetime {
+pub(crate) enum TipLifetime {
     #[default]
     WhileActive,
     Timed,
-    UntilDismissed,
     Persistent,
 }
 
@@ -33,7 +33,7 @@ pub(crate) enum Lifetime {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Presentation {
     #[serde(default)]
-    pub lifetime: Lifetime,
+    pub lifetime: TipLifetime,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -103,6 +103,7 @@ fn default_once() -> u32 {
     deny_unknown_fields
 )]
 pub(crate) enum Trigger {
+    // Never,
     Interval {
         seconds: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -196,6 +197,9 @@ pub(crate) struct Reaction {
     pub steps: Vec<Step>,
 }
 
+/// # Task
+///
+/// The basic working unit of Nyra.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Task {
@@ -220,6 +224,20 @@ pub(crate) struct Task {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub on_stop: Option<Script>,
 }
+
+// pub const EMPTY_TASK: Task = Task {
+//     id: "EMPTY_TASK".to_string(),
+//     name: Some("EMPTY_TASK".to_string()),
+//     priority: None,
+//     trigger: Trigger::Never,
+//     tip: None,
+//     reaction: None,
+//     on_start: None,
+//     on_selected: None,
+//     on_completed: None,
+//     on_failed: None,
+//     on_stop: None,
+// };
 
 impl Task {
     pub fn new(id: String) -> Self {

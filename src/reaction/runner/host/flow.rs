@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     controller::events::{Sample, timestamp},
-    strategy::{Detector, Lifetime, RunOn, Trigger},
+    strategy::{Detector, RunOn, TipLifetime, Trigger},
 };
 
 #[derive(Default, serde::Serialize)]
@@ -118,17 +118,17 @@ impl Runtime<'_> {
         let mut updates = self.host.updates.lock().unwrap();
         if show {
             updates.eligible.insert(i);
-            if tip.lifetime == Lifetime::UntilDismissed {
-                updates.dismissible.insert(i);
-            }
+            // if tip.lifetime == TipLifetime::UntilDismissed {
+            //     updates.dismissible.insert(i);
+            // }
         } else {
             updates.eligible.remove(&i);
             updates.dismissible.remove(&i);
         }
         if let Some(clock) = self.source.clocks.get_mut(i) {
             let timeout = match tip.lifetime {
-                Lifetime::Timed => tip.duration_ms,
-                Lifetime::WhileActive
+                TipLifetime::Timed => tip.duration_ms,
+                TipLifetime::WhileActive
                     if matches!(self.registry.entries[i].trigger, Trigger::Hotkey { .. }) =>
                 {
                     Some(5000)
@@ -190,7 +190,7 @@ impl Runtime<'_> {
                 if task
                     .presentation
                     .as_ref()
-                    .is_some_and(|p| p.lifetime == Lifetime::WhileActive)
+                    .is_some_and(|p| p.lifetime == TipLifetime::WhileActive)
                 {
                     self.show(i, false);
                 }

@@ -494,7 +494,7 @@ impl Editor {
                     && let Some(tip) = &mut s.tip
                 {
                     tip.duration_ms = None;
-                    tip.lifetime = Lifetime::WhileActive;
+                    tip.lifetime = TipLifetime::WhileActive;
                 }
             }
             Command::Add(kind) => {

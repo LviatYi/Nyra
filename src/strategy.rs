@@ -319,9 +319,6 @@ impl Task {
         exists: &dyn Fn(&str) -> bool,
         bindings: &mut Vec<Binding>,
     ) -> Result<(Strategy, Job), String> {
-        if self.tip.is_none() && self.reaction.is_none() {
-            return Err("请启用提示或配置策略执行".into());
-        }
         let mut bind = |script: Script| {
             let export = script.export.unwrap_or_else(|| "default".into());
             let module = script.module;
@@ -371,12 +368,13 @@ impl Task {
                 return Err("提示颜色格式为 #RRGGBB".into());
             }
             if tip.refresh_ms.is_some_and(|ms| !valid_period(ms))
-                || (tip.lifetime == Lifetime::Timed && !tip.duration_ms.is_some_and(valid_period))
+                || (tip.lifetime == TipLifetime::Timed
+                    && !tip.duration_ms.is_some_and(valid_period))
             {
                 return Err("刷新与定时显示至少为 10ms".into());
             }
             if matches!(self.trigger, Trigger::Interval { .. })
-                && tip.lifetime != Lifetime::WhileActive
+                && tip.lifetime != TipLifetime::WhileActive
             {
                 return Err("间隔任务请通过展示秒数配置提示时长".into());
             }

@@ -36,7 +36,7 @@ pub enum Edit {
     RemoveTask,
     ToggleTip,
     Dynamic,
-    Lifetime(Lifetime),
+    Lifetime(TipLifetime),
     ToggleReaction,
     On(RunOn),
 }
@@ -343,7 +343,7 @@ impl Editor {
                 let tip = task.tip.as_mut().unwrap();
                 tip.lifetime = lifetime;
                 tip.duration_ms =
-                    (lifetime == Lifetime::Timed).then(|| tip.duration_ms.unwrap_or(5000));
+                    (lifetime == TipLifetime::Timed).then(|| tip.duration_ms.unwrap_or(5000));
             }
             Edit::ToggleReaction => task.reaction = task.reaction.is_none().then(Reaction::default),
             Edit::On(on) => {

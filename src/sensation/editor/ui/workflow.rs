@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     sensation::editor::workflow::{Edit, Page},
-    strategy::{Condition, Lifetime, MatchMode, Predicate, RunOn},
+    strategy::{Condition, MatchMode, Predicate, RunOn, TipLifetime},
 };
 
 fn control(p: &mut ChildSpawnerCommands, text: &str, edit: Edit, active: bool) {
@@ -171,9 +171,9 @@ pub(super) fn center(p: &mut ChildSpawnerCommands, state: &Editor) -> bool {
                     13.,
                     MUTED,
                 );
-                if tip.lifetime == Lifetime::UntilDismissed {
-                    label(p, "鼠标中键点击提示可将其关闭", 13., BRIGHT);
-                }
+                // if tip.lifetime == TipLifetime::UntilDismissed {
+                //     label(p, "鼠标中键点击提示可将其关闭", 13., BRIGHT);
+                // }
             } else {
                 label(
                     p,
@@ -360,21 +360,21 @@ pub(super) fn properties(p: &mut ChildSpawnerCommands, state: &Editor) {
                 row(p, |p| {
                     for (lifetime, name) in [
                         (
-                            Lifetime::WhileActive,
+                            TipLifetime::WhileActive,
                             if matches!(task.trigger, Trigger::Hotkey { .. }) {
                                 "默认 5 秒"
                             } else {
                                 "激活期间"
                             },
                         ),
-                        (Lifetime::Timed, "限时"),
-                        (Lifetime::UntilDismissed, "手动关闭"),
-                        (Lifetime::Persistent, "持续显示"),
+                        (TipLifetime::Timed, "限时"),
+                        // (TipLifetime::UntilDismissed, "手动关闭"),
+                        (TipLifetime::Persistent, "持续显示"),
                     ] {
                         control(p, name, Edit::Lifetime(lifetime), lifetime == tip.lifetime);
                     }
                 });
-                if tip.lifetime == Lifetime::Timed {
+                if tip.lifetime == TipLifetime::Timed {
                     field(
                         p,
                         Field::DisplayMs,
