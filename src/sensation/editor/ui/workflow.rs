@@ -82,7 +82,7 @@ pub(super) fn center(p: &mut ChildSpawnerCommands, state: &Editor) -> bool {
     p.spawn(pane(state, 1)).with_children(|p| match page {
         Page::Trigger => {
             row(p, |p| {
-                for mode in [Mode::Condition, Mode::Interval, Mode::Delay, Mode::Hotkey] {
+                for mode in [Mode::Condition, Mode::Interval, Mode::Hotkey] {
                     button(
                         p,
                         mode.title(),
@@ -147,7 +147,6 @@ pub(super) fn center(p: &mut ChildSpawnerCommands, state: &Editor) -> bool {
                         "间隔 {seconds} 秒，展示 {} 秒",
                         show_time.unwrap_or(crate::settings_default_values::DEFAULT_TIP_SHOW_TIME)
                     ),
-                    Trigger::Delay { duration_ms } => format!("启动 {duration_ms} ms 后触发一次"),
                     Trigger::Hotkey { key } => format!("按 {key} 触发"),
                     _ => String::new(),
                 };
@@ -298,7 +297,6 @@ fn perception(p: &mut ChildSpawnerCommands, state: &Editor) {
             field(p, Field::Release, "失效次数", release);
             field(p, Field::Cooldown, "冷却 ms", cooldown_ms);
         }
-        Trigger::Delay { duration_ms } => field(p, Field::Duration, "延时 ms", duration_ms),
         Trigger::Hotkey { key } => field(p, Field::Key, "全局热键", key),
     }
     if state.doc.collection.tasks.len() > 1 {

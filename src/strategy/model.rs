@@ -87,10 +87,11 @@ pub(crate) enum Predicate {
     },
 }
 
-fn period() -> u64 {
+fn default_period() -> u64 {
     300
 }
-fn once() -> u32 {
+
+fn default_once() -> u32 {
     1
 }
 
@@ -109,17 +110,14 @@ pub(crate) enum Trigger {
     },
     Condition {
         group: Group,
-        #[serde(default = "period")]
+        #[serde(default = "default_period")]
         poll_interval_ms: u64,
-        #[serde(default = "once")]
+        #[serde(default = "default_once")]
         confirm: u32,
-        #[serde(default = "once")]
+        #[serde(default = "default_once")]
         release: u32,
         #[serde(default)]
         cooldown_ms: u64,
-    },
-    Delay {
-        duration_ms: u64,
     },
     Hotkey {
         key: String,
@@ -129,7 +127,7 @@ pub(crate) enum Trigger {
 impl Trigger {
     pub fn priority(&self) -> i32 {
         match self {
-            Self::Condition { .. } | Self::Delay { .. } => 100,
+            Self::Condition { .. } => 100,
             _ => 0,
         }
     }

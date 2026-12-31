@@ -165,7 +165,6 @@ impl Navigation {
         match (&mut task.trigger, field) {
             (Trigger::Interval { seconds, .. }, Field::Seconds) => *seconds = number(value)?,
             (Trigger::Interval { show_time, .. }, Field::ShowTime) => *show_time = ms()?,
-            (Trigger::Delay { duration_ms }, Field::Duration) => *duration_ms = number(value)?,
             (
                 Trigger::Condition {
                     poll_interval_ms, ..

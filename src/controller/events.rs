@@ -128,9 +128,6 @@ impl EventSource {
                 } => {
                     clock.poll = Some((now, Duration::from_millis(poll_interval_ms)));
                 }
-                Trigger::Delay { duration_ms } => {
-                    clock.delay = now.checked_add(Duration::from_millis(duration_ms));
-                }
                 _ => {}
             }
             if let Some(ms) = task.presentation.as_ref().and_then(|p| p.refresh_ms) {

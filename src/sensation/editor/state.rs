@@ -77,7 +77,6 @@ pub(super) fn empty_image() -> UiCondition {
 pub enum Mode {
     Interval,
     Condition,
-    Delay,
     Hotkey,
 }
 
@@ -86,7 +85,6 @@ impl Mode {
         match task.trigger {
             Trigger::Interval { .. } => Self::Interval,
             Trigger::Condition { .. } => Self::Condition,
-            Trigger::Delay { .. } => Self::Delay,
             Trigger::Hotkey { .. } => Self::Hotkey,
         }
     }
@@ -95,7 +93,6 @@ impl Mode {
         match self {
             Self::Interval => "时间间隔",
             Self::Condition => "条件",
-            Self::Delay => "延时",
             Self::Hotkey => "全局热键",
         }
     }
@@ -469,7 +466,6 @@ impl Editor {
                     Mode::Hotkey => Trigger::Hotkey {
                         key: "Ctrl+Alt+R".into(),
                     },
-                    Mode::Delay => Trigger::Delay { duration_ms: 1000 },
                     Mode::Interval => Trigger::Interval {
                         seconds: 60,
                         show_time: Some(5),

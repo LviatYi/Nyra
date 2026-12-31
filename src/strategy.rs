@@ -362,9 +362,6 @@ impl Task {
             {
                 return Err("间隔与显示时长必须为正数，间隔换算为毫秒不得超出安全整数范围".into());
             }
-            Trigger::Delay { duration_ms } if *duration_ms > 9_007_199_254_740_991 => {
-                return Err("延时过长".into());
-            }
             _ => None,
         };
 
