@@ -119,7 +119,7 @@ impl Runtime<'_> {
         if show {
             updates.eligible.insert(i);
             // if tip.lifetime == TipLifetime::UntilDismissed {
-            //     updates.dismissible.insert(i);
+            updates.dismissible.insert(i);
             // }
         } else {
             updates.eligible.remove(&i);
