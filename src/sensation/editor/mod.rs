@@ -14,7 +14,6 @@ use crate::{
     perception::ImpressionStore,
     reaction::{DebugOptions, GlobalHotkeys, ReactionRunner},
     sensation::tip_overlay::{BorderPlayback, OverlayPresentation},
-    strategy::StepAction,
 };
 use bevy::{
     app::AppExit,
@@ -191,7 +190,9 @@ fn enter(
         return;
     }
     let resume = matches!(request, Request::Resume) && editor.is_some();
-    if !resume {
+    let draft = if resume {
+        None
+    } else {
         let base = entry.0.parent().unwrap();
         let (path, index) = match request {
             Request::Current | Request::Resume => {
@@ -216,17 +217,33 @@ fn enter(
             return;
         }
         match Editor::load(&path, index) {
-            Ok(editor) => commands.insert_resource(editor),
+            Ok(editor) => Some(editor),
             Err(error) => return platform::error(owner, &error),
         }
-    }
-    if let Some(runner) = runner {
+    };
+    if let Some(runner) = runner.as_deref() {
         let mut updates = runner.updates.lock().unwrap();
-        if updates.executing_flow {
+        if updates.executing {
             drop(updates);
-            return platform::error(owner, "事件流程正在执行，请稍后重试");
+            return platform::error(owner, "任务正在执行，请稍后重试");
         }
         updates.paused = true;
+    }
+    if let Some(editor) = draft {
+        commands.insert_resource(editor);
+    }
+    if let Some(runner) = runner.as_deref() {
+        let snapshot = runner.updates.lock().unwrap().state.clone();
+        commands.queue(move |world: &mut World| {
+            let path = world.resource::<Entry>().0.clone();
+            let mut editor = world.resource_mut::<Editor>();
+            if editor.doc.path == path {
+                editor.shared = snapshot;
+                if editor.nav.page == workflow::Page::State {
+                    editor.redraw = true;
+                }
+            }
+        });
     }
     *mode = OverlayPresentation::Editor;
 }
@@ -480,7 +497,9 @@ fn execute(editor: &mut Editor, action: Action, owner: HWND) -> Result<(), Strin
             if !editor.doc.path.is_file() {
                 return Err("请先保存新文件".into());
             }
-            *editor = Editor::load(&editor.doc.path, editor.current)?;
+            let mut reloaded = Editor::load(&editor.doc.path, editor.current)?;
+            reloaded.shared = std::mem::take(&mut editor.shared);
+            *editor = reloaded;
             editor.feedback("已从磁盘重新加载");
         }
         Action::Save | Action::Apply => {
@@ -513,7 +532,7 @@ fn execute(editor: &mut Editor, action: Action, owner: HWND) -> Result<(), Strin
             editor.error = false;
         }
         Action::OpenScript => {
-            if let StepAction::Script { module, .. } = &editor.steps()[index.unwrap()].action {
+            if let Some(module) = editor.script() {
                 platform::edit_script(owner, &editor.doc.base().join(module))?;
             }
         }
@@ -560,13 +579,28 @@ fn process(
     {
         return;
     }
-    let remove = matches!(action, Action::Edit(workflow::Edit::Remove));
-    if (remove
-        || (action == Action::Delete
-            && state
-                .selected
-                .is_some_and(|i| matches!(state.steps()[i].action, StepAction::Branch { .. }))))
-        && !platform::confirm(owner, "删除此项及其包含的全部步骤？")
+    let remove = matches!(
+        action,
+        Action::Edit(workflow::Edit::Remove | workflow::Edit::RemoveTask)
+    );
+    let replace = match action {
+        Action::Trigger(mode) => {
+            mode != state::Mode::current(state.strategy())
+                && matches!(
+                    state.strategy().trigger,
+                    crate::strategy::Trigger::Condition { .. }
+                )
+        }
+        Action::Edit(workflow::Edit::ToggleReaction) => state.strategy().reaction.is_some(),
+        Action::Edit(workflow::Edit::ToggleTip) => state.strategy().tip.is_some(),
+        Action::Edit(workflow::Edit::Dynamic) => state
+            .strategy()
+            .tip
+            .as_ref()
+            .is_some_and(|tip| tip.text.is_some()),
+        _ => false,
+    };
+    if (remove || replace) && !platform::confirm(owner, "此操作会移除当前配置项及其内容，继续吗？")
     {
         return;
     }

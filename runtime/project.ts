@@ -1,6 +1,6 @@
 import {resolve} from "node:path";
 import {pathToFileURL} from "node:url";
-import type {NyraContext, Scalar, StrategyState, StrategyStore} from "./sdk";
+import type {NyraContext, StrategyState, StrategyStore} from "./sdk";
 
 interface Reference {
     strategyId: string;
@@ -8,7 +8,7 @@ interface Reference {
     export: string;
 }
 
-type Store = StrategyStore & Pick<StrategyState, "setVariable">;
+type Store = StrategyStore;
 
 export async function loadProject(
     references: Reference[],
@@ -34,23 +34,20 @@ export async function loadProject(
     }
     if (pause) debugger;
 
-    function invoke(index: number, event: {stepId?: string; inputs?: unknown} | null,
-                    variables: StrategyState["variables"], context?: NyraContext) {
+    function invoke(index: number, event: {stepId?: string; outputs?: unknown} | null,
+                    activation: Pick<StrategyState, "capturedAt" | "triggeredAt" | "samples" | "active">, context?: NyraContext) {
         const binding = bindings[index];
         if (!binding) throw new Error(`Unknown callback ${index}`);
         const {callback, ref, state} = binding;
-        let snapshot = Object.freeze(variables);
         const ctx = state ? Object.freeze({
             ...context,
+            ...activation,
             strategyId: ref.strategyId,
+            taskId: ref.strategyId,
+            state,
             storage: state,
-            get variables() { return snapshot; },
-            setVariable(key: string, value: Scalar) {
-                state.setVariable(key, value);
-                snapshot = Object.freeze({...snapshot, [key]: value});
-            },
             stepId: event?.stepId,
-            inputs: Object.freeze(event?.inputs ?? {}),
+            outputs: Object.freeze(event?.outputs ?? {}),
         }) : context;
         if (!ctx) throw new Error("Missing script context");
         const result = callback(ctx, event);

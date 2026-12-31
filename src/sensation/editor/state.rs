@@ -1,15 +1,10 @@
-use super::workflow::{Edit, Navigation, NodeKey, literal, step_id, walk};
+use super::workflow::{Edit, Navigation, Page, references};
 use crate::{
-    controller::events::ObservationCondition,
-    perception::types::TextObservation,
     perception::types::{
         CaptureTarget, ImageCondition, ImageConditionKind, ImagePosition, ImageSearch,
         PositionUnit, Region,
     },
-    reaction::sdk_types::{
-        ClickRepeatOption, DelayCondition, DelayConditionKind, ScreenPoint, UiCondition,
-    },
-    strategy::expression::ValueType,
+    reaction::sdk_types::{ClickRepeatOption, ScreenPoint, UiCondition},
     strategy::*,
 };
 use bevy::prelude::Resource;
@@ -17,8 +12,6 @@ use std::{collections::BTreeMap, fs, io::Write, path::Path};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    Set,
-    Branch,
     Image,
     Script,
     Click,
@@ -30,8 +23,6 @@ pub enum Kind {
 impl Kind {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Set => "设置变量",
-            Self::Branch => "条件分支",
             Self::Image => "等待图像",
             Self::Script => "脚本",
             Self::Click => "点击",
@@ -44,15 +35,6 @@ impl Kind {
     fn action(self) -> StepAction {
         let origin = ScreenPoint { x: 0, y: 0 };
         match self {
-            Self::Set => StepAction::Set {
-                variable: String::new(),
-                value: literal(0),
-            },
-            Self::Branch => StepAction::Branch {
-                condition: literal(true),
-                then: vec![],
-                otherwise: vec![],
-            },
             Self::Click => StepAction::Click {
                 position: origin,
                 repeat: None,
@@ -70,8 +52,6 @@ impl Kind {
                 condition: empty_image(),
             },
             Self::Script => StepAction::Script {
-                inputs: vec![],
-                outputs: vec![],
                 module: String::new(),
                 export: None,
             },
@@ -95,45 +75,44 @@ pub(super) fn empty_image() -> UiCondition {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    Manual,
-    Hotkey,
     Interval,
+    Condition,
     Delay,
-    Image,
+    Hotkey,
 }
 
 impl Mode {
-    pub fn current(strategy: &Declaration) -> Self {
-        match strategy.trigger {
-            None => Self::Manual,
-            Some(Trigger::Schedule(Schedule::Hotkey { .. })) => Self::Hotkey,
-            Some(Trigger::Schedule(Schedule::Interval { .. })) => Self::Interval,
-            Some(Trigger::Condition(UiCondition::Delay(_))) => Self::Delay,
-            Some(Trigger::Condition(UiCondition::Image(_))) => Self::Image,
+    pub fn current(task: &Task) -> Self {
+        match task.trigger {
+            Trigger::Interval { .. } => Self::Interval,
+            Trigger::Condition { .. } => Self::Condition,
+            Trigger::Delay { .. } => Self::Delay,
+            Trigger::Hotkey { .. } => Self::Hotkey,
         }
     }
 
     pub fn title(self) -> &'static str {
         match self {
-            Self::Manual => "常规",
-            Self::Hotkey => "全局热键",
-            Self::Interval => "周期",
+            Self::Interval => "时间间隔",
+            Self::Condition => "条件",
             Self::Delay => "延时",
-            Self::Image => "图像",
+            Self::Hotkey => "全局热键",
         }
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Field {
-    ItemName,
-    Initial,
+    Priority,
     Refresh,
-    Timer,
+    DisplayMs,
     Color,
-    InputName(usize),
-    OutputName(usize),
-    Literal(NodeKey, ValueType),
+    Icon,
+    Contains,
+    Confirm,
+    Release,
+    Cooldown,
+    Repeat,
     Name,
     Id,
     Key,
@@ -172,7 +151,6 @@ pub enum Command {
     Hide,
     Append,
     Select(usize),
-    Settings,
     Trigger(Mode),
     Step(usize),
     Add(Kind),
@@ -192,7 +170,7 @@ pub enum Command {
 pub struct Editor {
     pub doc: Document,
     pub nav: Navigation,
-    pub picker: Option<NodeKey>,
+    pub shared: BTreeMap<String, serde_json::Value>,
     pub current: usize,
     pub selected: Option<usize>,
     pub pending: BTreeMap<String, Vec<u8>>,
@@ -203,12 +181,22 @@ pub struct Editor {
     pub scroll: [f32; 3],
 }
 
-fn fresh_strategy(index: usize) -> Declaration {
-    Declaration {
-        id: format!("strategy-{index}"),
-        name: Some(format!("新策略 {index}")),
-        ..Default::default()
+fn fresh_task(index: usize) -> Task {
+    let mut task = Task::new(format!("task-{index}"));
+    task.name = Some(format!("新任务 {index}"));
+    task
+}
+
+fn step_id(task: &Task) -> String {
+    let mut n = 1;
+    while task
+        .reaction
+        .as_ref()
+        .is_some_and(|r| r.steps.iter().any(|s| s.id == format!("step-{n}")))
+    {
+        n += 1;
     }
+    format!("step-{n}")
 }
 
 fn optional(s: &str) -> Option<String> {
@@ -223,13 +211,13 @@ pub(super) fn number<T: std::str::FromStr>(s: &str) -> Result<T, String> {
 
 pub fn set_field(
     nav: &mut Navigation,
-    strategy: &mut Declaration,
+    strategy: &mut Task,
     index: Option<usize>,
     field: Field,
     value: &str,
 ) -> Result<(), String> {
     use Field::*;
-    nav.apply_field(strategy, index, field, value)?;
+    nav.apply_field(strategy, field, value)?;
     if let Some(image) = nav.image_mut(strategy, index) {
         match field {
             Template => image.template = value.into(),
@@ -308,24 +296,6 @@ pub fn set_field(
             ) => delay.duration_ms = number(value)?,
             _ => {}
         }
-    } else {
-        match (field, &mut strategy.trigger) {
-            (Name, _) => strategy.name = optional(value),
-            (Id, _) => strategy.id = value.to_owned(),
-            (Text, _) => strategy.tip.text = optional(value).map(TipText::Static),
-            (Key, Some(Trigger::Schedule(Schedule::Hotkey { key }))) => *key = value.into(),
-            (Key, _) => strategy.hotkey = optional(value),
-            (Seconds, Some(Trigger::Schedule(Schedule::Interval { seconds, .. }))) => {
-                *seconds = number(value)?
-            }
-            (ShowTime, Some(Trigger::Schedule(Schedule::Interval { show_time, .. }))) => {
-                *show_time = optional(value).map(|s| number(&s)).transpose()?;
-            }
-            (Duration, Some(Trigger::Condition(UiCondition::Delay(delay)))) => {
-                delay.duration_ms = number(value)?
-            }
-            _ => {}
-        }
     }
     Ok(())
 }
@@ -334,18 +304,18 @@ impl Editor {
     pub fn load(path: &Path, index: usize) -> Result<Self, String> {
         let dirty = !path.try_exists().map_err(|e| e.to_string())?;
         let mut doc = if dirty {
-            Document::new(path.to_owned(), fresh_strategy(1))
+            Document::new(path.to_owned(), fresh_task(1))
         } else {
             Document::open(path)?
         };
-        if doc.collection.strategies.is_empty() {
-            doc.collection.strategies.push(fresh_strategy(1));
+        if doc.collection.tasks.is_empty() {
+            doc.collection.tasks.push(fresh_task(1));
         }
         let mut state = Self {
-            current: index.min(doc.collection.strategies.len() - 1),
+            current: index.min(doc.collection.tasks.len() - 1),
             selected: None,
             nav: Navigation::default(),
-            picker: None,
+            shared: BTreeMap::new(),
             doc,
             pending: BTreeMap::new(),
             dirty,
@@ -358,12 +328,12 @@ impl Editor {
         Ok(state)
     }
 
-    pub fn strategy(&self) -> &Declaration {
-        &self.doc.collection.strategies[self.current]
+    pub fn strategy(&self) -> &Task {
+        &self.doc.collection.tasks[self.current]
     }
 
-    pub fn strategy_mut(&mut self) -> &mut Declaration {
-        &mut self.doc.collection.strategies[self.current]
+    pub fn strategy_mut(&mut self) -> &mut Task {
+        &mut self.doc.collection.tasks[self.current]
     }
 
     pub fn image(&self) -> Option<&ImageCondition> {
@@ -413,11 +383,11 @@ impl Editor {
 
     pub fn capture(&mut self, bytes: Vec<u8>, region: Region) {
         let nav = self.nav.clone();
-        if let Some(TextObservation::Text {
+        if let Some(Condition::Predicate(Predicate::Text {
             region: area,
             target,
             ..
-        }) = nav.text_mut(self.strategy_mut())
+        })) = nav.condition_mut(self.strategy_mut())
         {
             *area = region;
             *target = CaptureTarget::default();
@@ -448,22 +418,28 @@ impl Editor {
             self.edit(action);
             return;
         }
-        self.picker = None;
-        if command == Command::Target && self.toggle_ocr_target() {
-            return;
-        }
         if matches!(
             command,
-            Command::Settings | Command::Append | Command::Select(_)
+            Command::Append | Command::Select(_) | Command::Trigger(_)
         ) {
             self.nav = Navigation::default();
+            self.selected = None;
         }
         let nav = self.nav.clone();
         let index = self.selected;
-        let mut script = None;
         if command == Command::NewScript {
-            let source = b"export default function execute() {\n    return true;\n}\n";
-            script = Some(self.stage("scripts", "ts", source.to_vec()));
+            let source = match nav.page {
+                Page::Tip => "export default function tipText() {\n    return \"Nyra\";\n}\n",
+                Page::Trigger => "export default function detect() {\n    return false;\n}\n",
+                _ => "export default function execute() {\n    return true;\n}\n",
+            };
+            let path = self.stage("scripts", "ts", source.as_bytes().to_vec());
+            let mut nav = nav;
+            let s = self.strategy_mut();
+            set_field(&mut nav, s, index, Field::Module, &path).unwrap();
+            set_field(&mut nav, s, index, Field::Export, "").unwrap();
+            self.dirty = true;
+            return;
         }
         let s = self.strategy_mut();
         match command {
@@ -473,53 +449,61 @@ impl Editor {
                 self.scroll[1] = 0.;
             }
             Command::Append => {
-                let list = &mut self.doc.collection.strategies;
+                let list = &mut self.doc.collection.tasks;
                 let mut i = list.len() + 1;
-                while list.iter().any(|s| s.id == format!("strategy-{i}")) {
+                while list.iter().any(|s| s.id == format!("task-{i}")) {
                     i += 1;
                 }
                 self.current = list.len();
-                list.push(fresh_strategy(i));
+                list.push(fresh_task(i));
                 self.selected = None;
                 self.scroll[0] = f32::MAX;
                 self.scroll[1] = 0.;
             }
-            Command::Settings => self.selected = None,
             Command::Step(i) => self.selected = Some(i),
             Command::Trigger(mode) => {
                 if Mode::current(s) == mode {
                     return;
                 }
-                if let Some(Trigger::Schedule(Schedule::Hotkey { key })) = &s.trigger {
-                    s.hotkey = Some(key.clone());
-                }
                 s.trigger = match mode {
-                    Mode::Manual => None,
-                    Mode::Hotkey => Some(Trigger::Schedule(Schedule::Hotkey {
-                        key: s.hotkey.take().unwrap_or_else(|| "Ctrl+Alt+R".into()),
-                    })),
-                    Mode::Delay => Some(Trigger::Condition(UiCondition::Delay(DelayCondition {
-                        kind: DelayConditionKind::Delay,
-                        duration_ms: 1000,
-                    }))),
-                    Mode::Interval => Some(Trigger::Schedule(Schedule::Interval {
-                        seconds: 10,
-                        show_time: None,
-                    })),
-                    Mode::Image => Some(Trigger::Condition(empty_image())),
+                    Mode::Hotkey => Trigger::Hotkey {
+                        key: "Ctrl+Alt+R".into(),
+                    },
+                    Mode::Delay => Trigger::Delay { duration_ms: 1000 },
+                    Mode::Interval => Trigger::Interval {
+                        seconds: 60,
+                        show_time: Some(5),
+                    },
+                    Mode::Condition => Trigger::Condition {
+                        group: Group {
+                            mode: MatchMode::Any,
+                            conditions: vec![],
+                        },
+                        poll_interval_ms: 300,
+                        confirm: 1,
+                        release: 1,
+                        cooldown_ms: 0,
+                    },
                 };
+                if let Some(r) = &mut s.reaction {
+                    if mode == Mode::Hotkey || matches!(r.on, RunOn::Active | RunOn::Leave) {
+                        r.on = RunOn::Manual;
+                        r.repeat_ms = None;
+                    }
+                    if mode == Mode::Hotkey {
+                        r.key = None;
+                    }
+                }
+                if mode == Mode::Interval
+                    && let Some(tip) = &mut s.tip
+                {
+                    tip.duration_ms = None;
+                    tip.lifetime = Lifetime::WhileActive;
+                }
             }
             Command::Add(kind) => {
                 let id = step_id(s);
-                let mut action = kind.action();
-                if let StepAction::Set { variable, value } = &mut action
-                    && let Some(first) = s.variables.first()
-                {
-                    *variable = first.name.clone();
-                    if !first.initial.is_null() {
-                        *value = literal(first.initial.clone());
-                    }
-                }
+                let action = kind.action();
                 let steps = nav.steps_mut(s);
                 steps.push(Step { id, action });
                 self.selected = Some(steps.len() - 1);
@@ -527,7 +511,7 @@ impl Editor {
             }
             Command::Copy => {
                 let i = index.unwrap();
-                let mut step = nav.steps(s)[i].clone();
+                let mut step = nav.steps_mut(s)[i].clone();
                 step.id = step_id(s);
                 nav.steps_mut(s).insert(i + 1, step);
                 self.selected = Some(i + 1);
@@ -543,14 +527,6 @@ impl Editor {
                 let step = steps.remove(from);
                 steps.insert(to, step);
                 self.selected = Some(to);
-            }
-            Command::NewScript => {
-                if let StepAction::Script { module, export, .. } =
-                    &mut nav.steps_mut(s)[index.unwrap()].action
-                {
-                    *module = script.unwrap();
-                    *export = None;
-                }
             }
             Command::Search => {
                 let image = nav.image_mut(s, index).unwrap();
@@ -575,8 +551,14 @@ impl Editor {
                 };
             }
             Command::Target => {
-                let image = nav.image_mut(s, index).unwrap();
-                image.target = match image.target {
+                let target = if let Some(Condition::Predicate(Predicate::Text { target, .. })) =
+                    nav.condition_mut(s)
+                {
+                    target
+                } else {
+                    &mut nav.image_mut(s, index).unwrap().target
+                };
+                *target = match target {
                     CaptureTarget::Window { .. } => CaptureTarget::default(),
                     _ => CaptureTarget::Window {
                         title: String::new(),
@@ -585,10 +567,7 @@ impl Editor {
             }
             _ => return,
         }
-        if !matches!(
-            command,
-            Command::Step(_) | Command::Select(_) | Command::Settings
-        ) {
+        if !matches!(command, Command::Step(_) | Command::Select(_)) {
             self.dirty = true;
         }
         if !matches!(command, Command::Target | Command::Search) {
@@ -599,25 +578,25 @@ impl Editor {
     pub fn save(&mut self) -> Result<(), String> {
         self.validate()?;
         let mut refs = Vec::new();
-        for strategy in &self.doc.collection.strategies {
-            if let Some(Trigger::Condition(UiCondition::Image(image))) = &strategy.trigger {
-                refs.push(image.template.clone());
+        for task in &self.doc.collection.tasks {
+            if let Trigger::Condition { group, .. } = &task.trigger {
+                references(group, &mut refs);
             }
-            for observation in strategy.observations.values() {
-                if let ObservationCondition::Ui(UiCondition::Image(image)) = observation {
-                    refs.push(image.template.clone());
-                }
-            }
-            for steps in
-                std::iter::once(&strategy.steps).chain(strategy.flows.iter().map(|f| &f.steps))
+            if let Some(TipText::Dynamic(script)) =
+                task.tip.as_ref().and_then(|tip| tip.text.as_ref())
             {
-                walk(steps, &mut |step| match &step.action {
-                    StepAction::Wait {
-                        condition: UiCondition::Image(image),
-                    } => refs.push(image.template.clone()),
-                    StepAction::Script { module, .. } => refs.push(module.clone()),
-                    _ => {}
-                });
+                refs.push(script.module.clone());
+            }
+            if let Some(reaction) = &task.reaction {
+                for step in &reaction.steps {
+                    match &step.action {
+                        StepAction::Wait {
+                            condition: UiCondition::Image(image),
+                        } => refs.push(image.template.clone()),
+                        StepAction::Script { module, .. } => refs.push(module.clone()),
+                        _ => {}
+                    }
+                }
             }
         }
         let mut created = Vec::new();

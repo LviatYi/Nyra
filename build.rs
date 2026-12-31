@@ -60,7 +60,6 @@ macro_rules! define_sdk {
                 visited: HashSet::new(),
                 declarations: BTreeMap::new(),
             };
-            types.visit::<perception_types::TextObservation>();
             $(types.visit::<$property_type>();)*
             $($(types.visit::<$argument_type>();)*)*
             for declaration in types.declarations.into_values() {

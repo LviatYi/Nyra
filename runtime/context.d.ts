@@ -140,8 +140,6 @@ x: number,
  */
 y: number, };
 
-export type TextObservation = { "kind": "text", region: Region, target?: CaptureTarget, pollIntervalMs?: number, };
-
 /**
  * A blocking prerequisite for an input action.
  */

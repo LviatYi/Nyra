@@ -1,4 +1,4 @@
-use super::{Collection, Declaration};
+use super::{Collection, Task};
 use std::{
     fs,
     io::Write,
@@ -8,7 +8,6 @@ use std::{
 pub(crate) struct Document {
     pub path: PathBuf,
     pub collection: Collection,
-    single: bool,
     saved: Option<blake3::Hash>,
 }
 
@@ -16,33 +15,24 @@ impl Document {
     pub fn open(path: &Path) -> Result<Self, String> {
         let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let source = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-        let parse_error = |e| format!("{}: {e}", path.display());
-        let value: serde_json::Value = serde_json::from_slice(source).map_err(parse_error)?;
-        let single = value.get("strategies").is_none();
-        let collection = if single {
-            Collection {
-                strategies: vec![serde_json::from_slice(source).map_err(parse_error)?],
-                timeout_ms: None,
-            }
-        } else {
-            serde_json::from_slice(source).map_err(parse_error)?
-        };
+        let collection =
+            serde_json::from_slice(source).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(Self {
             path: path.to_owned(),
             collection,
-            single,
             saved: Some(blake3::hash(&bytes)),
         })
     }
 
-    pub fn new(path: PathBuf, strategy: Declaration) -> Self {
+    pub fn new(path: PathBuf, task: Task) -> Self {
         Self {
             path,
             collection: Collection {
-                strategies: vec![strategy],
+                id: None,
+                name: None,
+                tasks: vec![task],
                 timeout_ms: None,
             },
-            single: true,
             saved: None,
         }
     }
@@ -52,12 +42,7 @@ impl Document {
     }
 
     pub fn save(&mut self) -> Result<(), String> {
-        let mut bytes = if self.single && self.collection.strategies.len() == 1 {
-            serde_json::to_vec_pretty(&self.collection.strategies[0])
-        } else {
-            serde_json::to_vec_pretty(&self.collection)
-        }
-        .map_err(|e| e.to_string())?;
+        let mut bytes = serde_json::to_vec_pretty(&self.collection).map_err(|e| e.to_string())?;
         bytes.push(b'\n');
         let current = match fs::read(&self.path) {
             Ok(data) => Some(blake3::hash(&data)),

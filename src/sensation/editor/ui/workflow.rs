@@ -1,20 +1,14 @@
 use super::*;
 use crate::{
-    controller::events::ObservationCondition,
-    perception::types::TextObservation,
-    sensation::editor::workflow::{Choice, Edit, NodeKey, Page, Slot},
-    strategy::{
-        Event, Input as Binding, Output,
-        expression::{Expr, Operator, ValueType},
-    },
+    sensation::editor::workflow::{Edit, Page},
+    strategy::{Condition, Lifetime, MatchMode, Predicate, RunOn},
 };
-use serde_json::Value;
 
-fn control(p: &mut ChildSpawnerCommands, name: &str, edit: Edit, active: bool) {
-    button(p, name, Action::Edit(edit), active);
+fn control(p: &mut ChildSpawnerCommands, text: &str, edit: Edit, active: bool) {
+    button(p, text, Action::Edit(edit), active);
 }
 
-fn group(p: &mut ChildSpawnerCommands, body: impl FnOnce(&mut ChildSpawnerCommands)) {
+fn row(p: &mut ChildSpawnerCommands, body: impl FnOnce(&mut ChildSpawnerCommands)) {
     p.spawn(Node {
         flex_wrap: FlexWrap::Wrap,
         column_gap: px(6),
@@ -25,504 +19,218 @@ fn group(p: &mut ChildSpawnerCommands, body: impl FnOnce(&mut ChildSpawnerComman
     .with_children(body);
 }
 
-fn section(p: &mut ChildSpawnerCommands, text: &str) {
+fn heading(p: &mut ChildSpawnerCommands, title: &str) {
     rule(p);
-    label(p, text, 13., MUTED);
+    label(p, title, 13., MUTED);
 }
 
-pub(super) fn navigation(p: &mut ChildSpawnerCommands, state: &Editor) {
-    let s = state.strategy();
-    let page = state.nav.page;
-    let item = |p: &mut ChildSpawnerCommands, name: &str, target| {
-        control(p, &short(name, 10), Edit::Page(target), page == target);
-    };
-    section(p, "感知");
-    for (i, key) in s.observations.keys().enumerate() {
-        item(p, key, Page::Observation(i));
+fn mode_label(mode: MatchMode) -> &'static str {
+    match mode {
+        MatchMode::All => "全部成立",
+        MatchMode::Any => "任一成立",
+        MatchMode::None => "全部不成立",
     }
-    group(p, |p| {
-        control(p, "＋ 图像", Edit::NewObservation(false), false);
-        control(p, "＋ OCR", Edit::NewObservation(true), false);
-    });
-    section(p, "状态");
-    for (i, v) in s.variables.iter().enumerate() {
-        item(p, &v.name, Page::Variable(i));
-    }
-    control(p, "＋ 变量", Edit::NewVariable, false);
-    section(p, "流程");
-    item(p, "手动操作", Page::Main);
-    for (i, f) in s.flows.iter().enumerate() {
-        item(p, &f.id, Page::Flow(i));
-    }
-    control(p, "＋ 事件流程", Edit::NewFlow, false);
-    section(p, "呈现");
-    item(p, "Tip Overlay", Page::Tip);
-}
-
-fn type_label(ty: ValueType) -> &'static str {
-    match ty {
-        ValueType::Boolean => "布尔",
-        ValueType::Number => "数值",
-        ValueType::String => "文本",
-        ValueType::Duration => "时长 ms",
-        ValueType::Timestamp => "时间戳 ms",
-    }
-}
-
-fn event_label(event: &Event) -> &str {
-    match event {
-        Event::Start => "策略启动",
-        Event::Timer { .. } => "定时器",
-        Event::Observation { name } => name.as_deref().unwrap_or("任意感知"),
-    }
-}
-
-fn op_label(op: Operator) -> &'static str {
-    use Operator::*;
-    match op {
-        And => "与 AND",
-        Or => "或 OR",
-        Not => "非 NOT",
-        Known => "有值",
-        Equal => "等于",
-        Greater => "大于",
-        Less => "小于",
-        Contains => "文本包含",
-        Add => "加",
-        Subtract => "减",
-        Multiply => "乘",
-        Divide => "除",
-        Modulo => "取余",
-        Ceil => "向上取整",
-        Countdown => "读秒转时长",
-        Remaining => "波次剩余时间",
-    }
-}
-
-fn display(value: &Value) -> String {
-    match value {
-        Value::Null => String::new(),
-        Value::String(v) => v.clone(),
-        _ => value.to_string(),
-    }
-}
-
-pub(super) fn describe(expr: &Expr) -> String {
-    match expr {
-        Expr::Literal { value } => display(value),
-        Expr::Read { source } => source.clone(),
-        Expr::Apply { op, args } => format!(
-            "{}({})",
-            op_label(*op),
-            args.iter().map(describe).collect::<Vec<_>>().join(", ")
-        ),
-    }
-}
-
-fn expression(p: &mut ChildSpawnerCommands, state: &Editor, slot: Slot, root: &Expr) {
-    fn row(
-        p: &mut ChildSpawnerCommands,
-        state: &Editor,
-        key: NodeKey,
-        expr: &Expr,
-        depth: usize,
-    ) -> usize {
-        let name = match expr {
-            Expr::Read { source } => short(source, 23),
-            Expr::Literal { .. } => "常量".into(),
-            Expr::Apply { op, .. } => op_label(*op).into(),
-        };
-        p.spawn(line(34., 5.)).with_children(|p| {
-            label(
-                p,
-                "  ".repeat(depth.min(5)) + if depth == 0 { "◆" } else { "└" },
-                13.,
-                MINT,
-            );
-            control(
-                p,
-                &format!("{name}  ›"),
-                Edit::Pick(key),
-                state.picker == Some(key),
-            );
-        });
-        let mut next = key.1 + 1;
-        match expr {
-            Expr::Literal { value } => {
-                let ty = match value {
-                    Value::Bool(_) => ValueType::Boolean,
-                    Value::String(_) => ValueType::String,
-                    _ => ValueType::Number,
-                };
-                field(p, Field::Literal(key, ty), type_label(ty), display(value));
-            }
-            Expr::Apply { args, .. } => {
-                for arg in args {
-                    next = row(p, state, NodeKey(key.0, next), arg, depth + 1);
-                }
-            }
-            _ => {}
-        }
-        next
-    }
-    row(p, state, NodeKey(slot, 0), root, 0);
-}
-
-fn palette(p: &mut ChildSpawnerCommands, state: &Editor, key: NodeKey) {
-    use Operator::*;
-    label(p, "选择数据或运算", 17., BRIGHT);
-    control(p, "返回", Edit::Pick(key), false);
-    p.spawn(pane(state, 1)).with_children(|p| {
-        label(p, "常量", 13., MUTED);
-        group(p, |p| {
-            for ty in [ValueType::Boolean, ValueType::Number, ValueType::String] {
-                control(p, type_label(ty), Edit::Choose(Choice::Literal(ty)), false);
-            }
-        });
-        section(p, "逻辑与比较");
-        group(p, |p| {
-            for op in [And, Or, Not, Known, Equal, Greater, Less, Contains] {
-                control(p, op_label(op), Edit::Choose(Choice::Apply(op)), false);
-            }
-        });
-        section(p, "数值与时间");
-        group(p, |p| {
-            for op in [
-                Add, Subtract, Multiply, Divide, Modulo, Ceil, Countdown, Remaining,
-            ] {
-                control(p, op_label(op), Edit::Choose(Choice::Apply(op)), false);
-            }
-        });
-        label(p, "波次剩余时间（首次复活时间戳，周期）→ 毫秒", 12., MUTED);
-        label(p, "读秒转时长支持 mm:ss 或秒数，失败时无值", 12., MUTED);
-        section(p, "可用数据  /  now 为当前时间戳");
-        group(p, |p| {
-            for (i, key) in state
-                .nav
-                .sources(state.strategy(), state.selected)
-                .iter()
-                .enumerate()
-            {
-                control(p, key, Edit::Choose(Choice::Source(i)), false);
-            }
-        });
-    });
 }
 
 pub(super) fn center(p: &mut ChildSpawnerCommands, state: &Editor) -> bool {
-    if let Some(key) = state.picker {
-        palette(p, state, key);
-        return true;
-    }
-    let s = state.strategy();
-    if !state.nav.branches.is_empty() {
-        p.spawn(line(36., 10.)).with_children(|p| {
-            control(p, "‹ 上一级", Edit::Back, false);
-            let yes = state.nav.branches.last().unwrap().1;
-            label(
-                p,
-                format!(
-                    "第 {} 层 · {}",
-                    state.nav.branches.len(),
-                    if yes { "成立" } else { "否则" }
-                ),
-                15.,
-                MINT,
-            );
-        });
+    let task = state.strategy();
+    let page = state.nav.page;
+    p.spawn(line(32., 8.)).with_children(|p| {
+        label(
+            p,
+            short(task.name.as_deref().unwrap_or(&task.id), 16),
+            18.,
+            BRIGHT,
+        );
+        spacer(p);
+        label(
+            p,
+            format!(
+                "优先级  {}",
+                task.priority.unwrap_or_else(|| task.trigger.priority())
+            ),
+            13.,
+            MINT,
+        );
+    });
+    row(p, |p| {
+        for (key, title) in [
+            (Page::Trigger, "01  感知触发"),
+            (
+                Page::Tip,
+                if task.tip.is_some() {
+                    "02  策略提示"
+                } else {
+                    "02  提示已关"
+                },
+            ),
+            (
+                Page::Reaction,
+                if task.reaction.is_some() {
+                    "03  策略执行"
+                } else {
+                    "03  执行已关"
+                },
+            ),
+        ] {
+            control(p, title, Edit::Page(key), key == page);
+        }
+    });
+    if page == Page::Reaction && task.reaction.is_some() {
         return false;
     }
-    match state.nav.page {
-        Page::Main => return false,
-        Page::Flow(i) => {
-            let f = &s.flows[i];
-            control(
-                p,
-                &format!(
-                    "{}   /   {}  ›",
-                    short(&f.id, 14),
-                    short(event_label(&f.on), 13)
-                ),
-                Edit::Page(state.nav.page),
-                state.selected.is_none(),
-            );
-            return false;
-        }
-        _ => {}
-    }
-    p.spawn(pane(state, 1))
-        .with_children(|p| match state.nav.page {
-            Page::Tip => {
-                label(p, "Tip Overlay", 20., BRIGHT);
-                if let Some(TipText::Static(template)) = &s.tip.text {
-                    label(p, short(template, 30), 18., MINT);
-                }
-                section(p, "显示条件");
-                label(
-                    p,
-                    s.tip
-                        .when
-                        .as_ref()
-                        .map(describe)
-                        .unwrap_or_else(|| "按策略调度显示".into()),
-                    14.,
-                    BRIGHT,
-                );
-                section(p, "文本绑定");
-                for input in &s.tip.bindings {
-                    label(
+    p.spawn(pane(state, 1)).with_children(|p| match page {
+        Page::Trigger => {
+            row(p, |p| {
+                for mode in [Mode::Condition, Mode::Interval, Mode::Delay, Mode::Hotkey] {
+                    button(
                         p,
-                        format!("${{{}}}  ←  {}", input.name, describe(&input.value)),
-                        14.,
-                        MINT,
-                    );
-                }
-                label(p, "在提示文本中引用 ${名称}，无值时显示 —", 13., MUTED);
-                label(
-                    p,
-                    "倒计时可使用 向上取整(除(波次剩余时间, 1000))",
-                    13.,
-                    MUTED,
-                );
-            }
-            Page::Observation(i) => {
-                let (name, obs) = s.observations.iter().nth(i).unwrap();
-                label(p, name, 20., BRIGHT);
-                label(p, "持续观测 · 在事件流程中选择此感知作为入口", 13., MUTED);
-                section(p, "可引用的结果");
-                let field = if matches!(obs, ObservationCondition::Text(_)) {
-                    "text"
-                } else {
-                    "matched"
-                };
-                for field in [field, "valid", "capturedAt", "status"] {
-                    label(p, format!("obs.{name}.{field}"), 15., MINT);
-                }
-                label(p, "未知或错误时不会自动判定为未匹配", 13., MUTED);
-            }
-            Page::Variable(i) => {
-                let v = &s.variables[i];
-                label(p, format!("var.{}", v.name), 20., MINT);
-                label(
-                    p,
-                    format!(
-                        "{}    /    初始值 {}",
-                        type_label(v.ty),
-                        display(&v.initial)
-                    ),
-                    15.,
-                    BRIGHT,
-                );
-                label(p, "当前策略的全部流程共享此变量", 13., MUTED);
-                label(
-                    p,
-                    "持久化变量按策略 ID 和变量名保存，改名后重新初始化",
-                    13.,
-                    MUTED,
-                );
-            }
-            _ => {}
-        });
-    true
-}
-
-fn inputs(p: &mut ChildSpawnerCommands, state: &Editor, values: &[Binding], tip: bool) {
-    for (i, input) in values.iter().enumerate() {
-        section(p, if tip { "文本绑定" } else { "脚本输入" });
-        field(p, Field::InputName(i), "名称", &input.name);
-        expression(
-            p,
-            state,
-            if tip { Slot::Text(i) } else { Slot::Input(i) },
-            &input.value,
-        );
-        control(p, "移除绑定", Edit::RemoveInput(i), false);
-    }
-    control(
-        p,
-        if tip {
-            "＋ 文本绑定"
-        } else {
-            "＋ 输入"
-        },
-        Edit::AddInput,
-        false,
-    );
-}
-
-pub(super) fn ports(
-    p: &mut ChildSpawnerCommands,
-    state: &Editor,
-    args: &[Binding],
-    outputs: &[Output],
-) {
-    section(p, "ctx.inputs  /  输入");
-    inputs(p, state, args, false);
-    section(p, "返回具名对象  /  输出");
-    for (i, out) in outputs.iter().enumerate() {
-        field(p, Field::OutputName(i), "名称", &out.name);
-        group(p, |p| {
-            control(p, type_label(out.ty), Edit::OutputType(i), false);
-            control(p, "移除", Edit::RemoveOutput(i), false);
-        });
-    }
-    control(p, "＋ 输出", Edit::AddOutput, false);
-}
-
-pub(super) fn branch(
-    p: &mut ChildSpawnerCommands,
-    state: &Editor,
-    condition: &Expr,
-    yes: usize,
-    no: usize,
-) {
-    section(p, "条件  /  无值时跳过两条路径");
-    expression(p, state, Slot::Value, condition);
-    section(p, "编辑子流程");
-    group(p, |p| {
-        control(p, &format!("成立 · {yes} 步  ›"), Edit::Enter(true), true);
-        control(p, &format!("否则 · {no} 步  ›"), Edit::Enter(false), false);
-    });
-}
-
-pub(super) fn assign(p: &mut ChildSpawnerCommands, state: &Editor, variable: &str, value: &Expr) {
-    let name = if variable.is_empty() {
-        "选择变量"
-    } else {
-        variable
-    };
-    control(
-        p,
-        &format!("写入 · {}  ↻", short(name, 16)),
-        Edit::AssignTo,
-        false,
-    );
-    section(p, "赋值来源");
-    expression(p, state, Slot::Value, value);
-}
-
-pub(super) fn properties(p: &mut ChildSpawnerCommands, state: &Editor) {
-    let s = state.strategy();
-    if !state.nav.branches.is_empty() {
-        label(p, "从下方添加分支内的步骤", 13., MUTED);
-        return;
-    }
-    match state.nav.page {
-        Page::Main => return settings(p, state),
-        Page::Tip => {
-            match &s.tip.text {
-                Some(TipText::Dynamic(script)) => {
-                    label(p, format!("TS · {}", script.module), 13., MINT)
-                }
-                text => {
-                    let text = match text {
-                        Some(TipText::Static(v)) => v.as_str(),
-                        _ => "",
-                    };
-                    field(p, Field::Text, "提示文本", text);
-                    inputs(p, state, &s.tip.bindings, true);
-                }
-            }
-            section(p, "显示与刷新");
-            control(
-                p,
-                if s.tip.when.is_some() {
-                    "移除显示条件"
-                } else {
-                    "＋ 显示条件"
-                },
-                Edit::ToggleWhen,
-                false,
-            );
-            if let Some(condition) = &s.tip.when {
-                expression(p, state, Slot::When, condition);
-            }
-            field(
-                p,
-                Field::Refresh,
-                "刷新 ms",
-                s.tip
-                    .refresh_ms
-                    .map(|ms| ms.to_string())
-                    .unwrap_or_default(),
-            );
-            field(
-                p,
-                Field::Color,
-                "#RRGGBB",
-                s.tip.color.as_deref().unwrap_or(""),
-            );
-            return;
-        }
-        Page::Flow(i) => {
-            let flow = &s.flows[i];
-            field(p, Field::ItemName, "流程名称", &flow.id);
-            section(p, "触发事件");
-            group(p, |p| {
-                control(p, "启动", Edit::Start, matches!(flow.on, Event::Start));
-                control(
-                    p,
-                    "定时",
-                    Edit::Timer,
-                    matches!(flow.on, Event::Timer { .. }),
-                );
-                if !s.observations.is_empty() {
-                    control(
-                        p,
-                        "任意感知",
-                        Edit::Observe(None),
-                        matches!(flow.on, Event::Observation { name: None }),
-                    );
-                }
-                for (n, key) in s.observations.keys().enumerate() {
-                    control(
-                        p,
-                        &short(key, 15),
-                        Edit::Observe(Some(n)),
-                        matches!(&flow.on, Event::Observation { name: Some(k) } if k == key),
+                        mode.title(),
+                        Action::Trigger(mode),
+                        mode == Mode::current(task),
                     );
                 }
             });
-            match flow.on {
-                Event::Timer { period_ms } => field(p, Field::Timer, "周期 ms", period_ms),
-                Event::Start => label(p, "策略加载后执行一次", 13., MUTED),
-                Event::Observation { .. } => label(p, "图像状态变化或 OCR 采样时运行", 13., MUTED),
+            if let Some(group) = state.nav.group(task) {
+                heading(p, "每轮汇总所有条件，点击条件卡片编辑");
+                row(p, |p| {
+                    if !state.nav.path.is_empty() {
+                        control(p, "‹ 上一级", Edit::Back, false);
+                    }
+                    for mode in [MatchMode::All, MatchMode::Any, MatchMode::None] {
+                        control(p, mode_label(mode), Edit::Match(mode), group.mode == mode);
+                    }
+                });
+                for (i, item) in group.conditions.iter().enumerate() {
+                    let (description, action) = match item {
+                        Condition::Image(image) => (
+                            format!("图像  ·  {}", filename(&image.template)),
+                            Edit::Select(i),
+                        ),
+                        Condition::Predicate(Predicate::Text { contains, .. }) => {
+                            (format!("OCR 包含  ·  {contains}"), Edit::Select(i))
+                        }
+                        Condition::Predicate(Predicate::Script { module, .. }) => {
+                            (format!("TS 判断  ·  {}", filename(module)), Edit::Select(i))
+                        }
+                        Condition::Group(g) => (
+                            format!(
+                                "{}  ·  {} 个条件  ›",
+                                mode_label(g.mode),
+                                g.conditions.len()
+                            ),
+                            Edit::Enter(i),
+                        ),
+                    };
+                    control(
+                        p,
+                        &format!("{:02}   {}", i + 1, short(&description, 26)),
+                        action,
+                        state.nav.leaf == Some(i),
+                    );
+                }
+                heading(p, "添加感知条件");
+                row(p, |p| {
+                    control(p, "＋ 图像", Edit::AddImage, false);
+                    control(p, "＋ OCR", Edit::AddText, false);
+                    control(p, "＋ TS", Edit::AddScript, false);
+                    control(p, "＋ 条件组", Edit::AddGroup, false);
+                });
+                control(p, "任务属性与采样参数", Edit::Page(Page::Trigger), false);
+                if !state.nav.path.is_empty() && state.nav.leaf.is_none() {
+                    control(p, "删除当前组", Edit::Remove, false);
+                }
+            } else {
+                heading(p, "任务概要");
+                let summary = match &task.trigger {
+                    Trigger::Interval { seconds, show_time } => format!(
+                        "间隔 {seconds} 秒，展示 {} 秒",
+                        show_time.unwrap_or(crate::settings_default_values::DEFAULT_TIP_SHOW_TIME)
+                    ),
+                    Trigger::Delay { duration_ms } => format!("启动 {duration_ms} ms 后触发一次"),
+                    Trigger::Hotkey { key } => format!("按 {key} 触发"),
+                    _ => String::new(),
+                };
+                label(p, summary, 16., BRIGHT);
             }
-            label(p, "事件触发时会自动执行流程中的操作", 13., WARN);
+            label(p, "数字越大越优先，高优先级提示会打断当前展示", 13., MUTED);
+            label(p, "无提示时按 Ctrl + Alt + E 返回编辑器", 13., MUTED);
         }
-        Page::Variable(i) => {
-            let v = &s.variables[i];
-            field(p, Field::ItemName, "变量名称", &v.name);
-            control(
-                p,
-                &format!("类型 · {}  ↻", type_label(v.ty)),
-                Edit::VariableType,
-                false,
-            );
-            field(p, Field::Initial, "初始值", display(&v.initial));
-            if v.ty == ValueType::Boolean {
-                label(p, "输入 true 或 false", 12., MUTED);
+        Page::Tip => {
+            if let Some(tip) = &task.tip {
+                heading(p, "Tip Overlay");
+                let content = match &tip.text {
+                    Some(TipText::Static(text)) => text.as_str(),
+                    Some(TipText::Dynamic(script)) => script.module.as_str(),
+                    None => task.name.as_deref().unwrap_or(&task.id),
+                };
+                label(p, short(content, 29), 18., MINT);
+                label(p, "文本中使用 ${键名} 引用同文件的共享状态", 13., MUTED);
+                label(
+                    p,
+                    "TS 可读取 ctx.state、ctx.triggeredAt、ctx.samples",
+                    13.,
+                    MUTED,
+                );
+                if tip.lifetime == Lifetime::UntilDismissed {
+                    label(p, "鼠标中键点击提示可将其关闭", 13., BRIGHT);
+                }
+            } else {
+                label(
+                    p,
+                    "静默任务不参与提示排队，可在后台更新共享状态",
+                    13.,
+                    MUTED,
+                );
             }
-            control(
-                p,
-                if v.persist {
-                    "持久化 · 已启用"
-                } else {
-                    "持久化 · 已关闭"
-                },
-                Edit::Persistent,
-                v.persist,
-            );
         }
-        Page::Observation(i) => {
-            let (name, obs) = s.observations.iter().nth(i).unwrap();
-            field(p, Field::ItemName, "感知名称", name);
-            if let ObservationCondition::Text(TextObservation::Text {
+        Page::Reaction => label(p, "执行已关闭，仅处理感知和提示", 14., MUTED),
+        Page::State => {
+            heading(p, "共享状态  /  进入编辑器时的运行快照");
+            if state.shared.is_empty() {
+                label(p, "尚无运行时数据", 14., MUTED);
+            }
+            for (key, value) in &state.shared {
+                label(p, short(key, 30), 14., MINT);
+                label(p, short(&value.to_string(), 42), 13., BRIGHT);
+            }
+        }
+    });
+    true
+}
+
+pub(super) fn script(p: &mut ChildSpawnerCommands, module: &str, export: &Option<String>) {
+    field(p, Field::Module, "脚本路径", module);
+    field(
+        p,
+        Field::Export,
+        "导出函数",
+        export.as_deref().unwrap_or(""),
+    );
+    label(p, "留空使用默认导出，新建脚本保存后可编辑", 12., MUTED);
+    row(p, |p| {
+        button(p, "新建脚本", Action::NewScript, true);
+        button(p, "选择脚本", Action::ChooseScript, false);
+        button(p, "编辑", Action::OpenScript, false);
+    });
+}
+
+fn perception(p: &mut ChildSpawnerCommands, state: &Editor) {
+    let task = state.strategy();
+    if let Some(condition) = state.nav.condition(task) {
+        control(p, "删除条件", Edit::Remove, false);
+        match condition {
+            Condition::Predicate(Predicate::Script { module, export }) => {
+                script(p, module, export);
+                label(p, "返回 true、false 或 null（未知）", 12., MUTED);
+                return;
+            }
+            Condition::Predicate(Predicate::Text {
                 region,
                 target,
-                poll_interval_ms,
-            }) = obs
-            {
+                contains,
+            }) => {
+                field(p, Field::Contains, "文本包含", contains);
                 button(p, "框选 OCR 屏幕区域", Action::Capture, true);
                 let window = matches!(target, CaptureTarget::Window { .. });
                 button(
@@ -542,12 +250,204 @@ pub(super) fn properties(p: &mut ChildSpawnerCommands, state: &Editor) {
                 field(p, Field::Y, "上", region.y);
                 field(p, Field::Width, "宽", region.width);
                 field(p, Field::Height, "高", region.height);
-                field(p, Field::Poll, "轮询 ms", poll_interval_ms.unwrap_or(500));
             }
-            if !matches!(obs, ObservationCondition::Ui(UiCondition::Delay(_))) {
-                button(p, "预览识别结果", Action::Preview, false);
+            _ => {}
+        }
+        button(p, "预览识别结果", Action::Preview, false);
+        return;
+    }
+    field(
+        p,
+        Field::Name,
+        "任务名称",
+        task.name.as_deref().unwrap_or(""),
+    );
+    field(p, Field::Id, "任务 ID", &task.id);
+    field(
+        p,
+        Field::Priority,
+        "优先级",
+        task.priority.map(|v| v.to_string()).unwrap_or_default(),
+    );
+    label(
+        p,
+        format!("留空使用默认值 {}", task.trigger.priority()),
+        12.,
+        MUTED,
+    );
+    heading(p, "触发参数");
+    match &task.trigger {
+        Trigger::Interval { seconds, show_time } => {
+            field(p, Field::Seconds, "间隔 秒", seconds);
+            field(
+                p,
+                Field::ShowTime,
+                "展示 秒",
+                show_time.map(|v| v.to_string()).unwrap_or_default(),
+            );
+        }
+        Trigger::Condition {
+            poll_interval_ms,
+            confirm,
+            release,
+            cooldown_ms,
+            ..
+        } => {
+            field(p, Field::Poll, "采样 ms", poll_interval_ms);
+            field(p, Field::Confirm, "成立次数", confirm);
+            field(p, Field::Release, "失效次数", release);
+            field(p, Field::Cooldown, "冷却 ms", cooldown_ms);
+        }
+        Trigger::Delay { duration_ms } => field(p, Field::Duration, "延时 ms", duration_ms),
+        Trigger::Hotkey { key } => field(p, Field::Key, "全局热键", key),
+    }
+    if state.doc.collection.tasks.len() > 1 {
+        heading(p, "任务管理");
+        control(p, "删除任务", Edit::RemoveTask, false);
+    }
+}
+
+pub(super) fn properties(p: &mut ChildSpawnerCommands, state: &Editor) {
+    let task = state.strategy();
+    match state.nav.page {
+        Page::Trigger => perception(p, state),
+        Page::Tip => {
+            control(
+                p,
+                if task.tip.is_some() {
+                    "关闭提示"
+                } else {
+                    "开启提示"
+                },
+                Edit::ToggleTip,
+                false,
+            );
+            let Some(tip) = &task.tip else { return };
+            let dynamic = matches!(tip.text, Some(TipText::Dynamic(_)));
+            control(
+                p,
+                if dynamic {
+                    "切换为文本"
+                } else {
+                    "切换为 TS"
+                },
+                Edit::Dynamic,
+                false,
+            );
+            match &tip.text {
+                Some(TipText::Dynamic(s)) => script(p, &s.module, &s.export),
+                Some(TipText::Static(text)) => field(p, Field::Text, "提示文本", text),
+                None => field(p, Field::Text, "提示文本", ""),
+            }
+            field(
+                p,
+                Field::Refresh,
+                "刷新 ms",
+                tip.refresh_ms.map(|v| v.to_string()).unwrap_or_default(),
+            );
+            field(
+                p,
+                Field::Color,
+                "#RRGGBB",
+                tip.color.as_deref().unwrap_or(""),
+            );
+            field(
+                p,
+                Field::Icon,
+                "图标路径",
+                tip.icon.as_deref().unwrap_or(""),
+            );
+            if !matches!(task.trigger, Trigger::Interval { .. }) {
+                heading(p, "展示生命周期");
+                row(p, |p| {
+                    for (lifetime, name) in [
+                        (
+                            Lifetime::WhileActive,
+                            if matches!(task.trigger, Trigger::Hotkey { .. }) {
+                                "默认 5 秒"
+                            } else {
+                                "激活期间"
+                            },
+                        ),
+                        (Lifetime::Timed, "限时"),
+                        (Lifetime::UntilDismissed, "手动关闭"),
+                        (Lifetime::Persistent, "持续显示"),
+                    ] {
+                        control(p, name, Edit::Lifetime(lifetime), lifetime == tip.lifetime);
+                    }
+                });
+                if tip.lifetime == Lifetime::Timed {
+                    field(
+                        p,
+                        Field::DisplayMs,
+                        "显示 ms",
+                        tip.duration_ms.unwrap_or(5000),
+                    );
+                }
             }
         }
+        Page::Reaction => {
+            control(
+                p,
+                if task.reaction.is_some() {
+                    "关闭执行"
+                } else {
+                    "开启执行"
+                },
+                Edit::ToggleReaction,
+                false,
+            );
+            let Some(reaction) = &task.reaction else {
+                return;
+            };
+            if matches!(task.trigger, Trigger::Hotkey { .. }) {
+                label(p, "按任务全局热键执行", 14., BRIGHT);
+                return;
+            }
+            heading(p, "执行时机");
+            row(p, |p| {
+                for (on, label) in [
+                    (RunOn::Manual, "手动"),
+                    (RunOn::Enter, "触发时"),
+                    (RunOn::Active, "持续"),
+                    (RunOn::Leave, "离开时"),
+                ] {
+                    if matches!(on, RunOn::Active | RunOn::Leave)
+                        && !matches!(task.trigger, Trigger::Condition { .. })
+                    {
+                        continue;
+                    }
+                    control(p, label, Edit::On(on), reaction.on == on);
+                }
+            });
+            if reaction.on == RunOn::Manual {
+                if task.tip.is_some() {
+                    field(
+                        p,
+                        Field::Key,
+                        "提示快捷键",
+                        reaction.key.as_deref().unwrap_or(""),
+                    );
+                    label(p, "留空仅可通过命令行执行", 12., MUTED);
+                } else {
+                    label(p, "静默任务需选择自动执行时机", 12., WARN);
+                }
+            } else {
+                label(p, "该任务会自动执行操作", 13., WARN);
+            }
+            if reaction.on == RunOn::Active {
+                field(
+                    p,
+                    Field::Repeat,
+                    "重复 ms",
+                    reaction.repeat_ms.unwrap_or(1000),
+                );
+            }
+        }
+        Page::State => {
+            label(p, "同文件任务通过 ctx.state 共享数据", 13., BRIGHT);
+            label(p, "脚本可调用 get / set / delete", 13., MUTED);
+            label(p, "set 第三个参数为可选有效期（毫秒）", 13., MUTED);
+        }
     }
-    control(p, "删除此项", Edit::Remove, false);
 }

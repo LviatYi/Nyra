@@ -405,7 +405,7 @@ pub(super) fn sync_notice(
     let Some(visuals) = config.resolve(&visual_assets, &asset_server) else {
         return;
     };
-    let initiative = job.is_some_and(|(_, job)| matches!(job, Job::Initiative { .. }));
+    let initiative = job.is_some_and(|(_, job)| matches!(job, Job::Condition { .. }));
     let tip = job.map(|(_, job)| job.tip());
     let shortcut = tip
         .and_then(|tip| tip.reaction.as_ref())

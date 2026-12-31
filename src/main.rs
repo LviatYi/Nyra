@@ -175,7 +175,7 @@ fn launch() -> Result<(), String> {
         }
     }
     if let Some(duration) = watch {
-        watch_tip_text(&mut runner, &jobs, duration)?;
+        watch_tip_text(&mut runner, jobs, duration)?;
         return runner.shutdown();
     }
     run(
@@ -189,33 +189,29 @@ fn launch() -> Result<(), String> {
 
 fn watch_tip_text(
     runner: &mut ReactionRunner,
-    jobs: &Jobs,
+    jobs: Jobs,
     duration: std::time::Duration,
 ) -> Result<(), String> {
-    let mut texts: Vec<_> = jobs.jobs.iter().map(|job| job.tip().text.clone()).collect();
-    let mut shown = vec![false; texts.len()];
+    let mut config = JobConfig(jobs);
+    let mut manager = controller::JobManager::default();
+    let mut state = controller::ActiveJobState::default();
+    let mut shown = None;
     let start = std::time::Instant::now();
     while start.elapsed() < duration {
         runner.poll();
         if let RunState::Failed(error) = runner.status().state {
             return Err(error);
         }
-        let mut updates = runner.updates.lock().unwrap();
-        for (index, text) in updates.tip_text.drain() {
-            if texts[index] != text {
-                texts[index] = text;
-                shown[index] = false;
-            }
-        }
-        for (index, text) in texts.iter().enumerate() {
-            if updates.hidden.contains(&index) {
-                shown[index] = false;
-            } else if !shown[index] {
+        manager.watch(runner, &mut config, &mut state, start.elapsed());
+        let current = state
+            .current_index()
+            .map(|i| (i, config.0.jobs[i].tip().text.clone()));
+        if shown != current {
+            if let Some((index, text)) = &current {
                 println!("[{index}] {text}");
-                shown[index] = true;
             }
+            shown = current;
         }
-        drop(updates);
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
     Ok(())

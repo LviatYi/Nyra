@@ -73,12 +73,6 @@ enum RunnerMessage {
         strategy_id: String,
         operation: storage::Operation,
     },
-    Variable {
-        version: u32,
-        strategy_id: String,
-        key: String,
-        value: Value,
-    },
     StartupFailed {
         version: u32,
         error: String,
@@ -262,7 +256,7 @@ impl ReactionRunner {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.updates.lock().unwrap().executing_flow
+        self.updates.lock().unwrap().executing
             || matches!(
                 self.status().state,
                 RunState::Running | RunState::CleaningUp
@@ -576,7 +570,7 @@ fn execute_step(
             duration_ms,
         }),
         StepAction::Log { message } => InputAction::Log(LogInput { message }),
-        StepAction::Script { .. } | StepAction::Branch { .. } | StepAction::Set { .. } => {
+        StepAction::Script { .. } => {
             return Err("Unexpected control operation on native worker".into());
         }
     };

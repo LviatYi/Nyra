@@ -5,26 +5,45 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use serde::Deserialize;
+use crate::controller::events::timestamp;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub(super) enum Operation {
-    Get { key: String },
-    Set { key: String, value: Value },
-    Delete { key: String },
+    Get {
+        key: String,
+    },
+    Set {
+        key: String,
+        value: Value,
+        #[serde(rename = "ttlMs")]
+        ttl_ms: Option<u64>,
+    },
+    Delete {
+        key: String,
+    },
     Flush,
 }
 
 #[derive(Default)]
 pub(super) struct Storage {
-    stores: HashMap<String, Store>,
+    store: Option<Store>,
+    next_expiry: Option<u64>,
+    changed: bool,
+}
+
+#[derive(Deserialize, Serialize, PartialEq)]
+struct Record {
+    key: String,
+    value: Value,
+    expires: Option<u64>,
 }
 
 struct Store {
     directory: PathBuf,
-    values: HashMap<blake3::Hash, Value>,
+    values: HashMap<blake3::Hash, Record>,
     dirty: HashSet<blake3::Hash>,
 }
 
@@ -34,24 +53,28 @@ impl Storage {
             .join(".nyra")
             .join(blake3::hash(strategy.as_bytes()).to_hex().as_str());
         let store = Store::load(directory).map_err(|e| format!("Storage {strategy}: {e}"))?;
-        self.stores.insert(strategy.to_owned(), store);
+        self.store = Some(store);
         Ok(())
     }
 
-    pub fn access(
-        &mut self,
-        strategy: &str,
-        operation: Operation,
-    ) -> Result<Option<Value>, String> {
-        let store = self
-            .stores
-            .get_mut(strategy)
-            .ok_or_else(|| format!("Storage {strategy} is not open"))?;
+    pub fn access(&mut self, operation: Operation) -> Result<Option<Value>, String> {
+        let store = self.store.as_mut().ok_or("State is not open")?;
         match operation {
             Operation::Get { key } => {
-                return Ok(store.values.get(&blake3::hash(key.as_bytes())).cloned());
+                let hash = blake3::hash(key.as_bytes());
+                return Ok(store
+                    .values
+                    .get(&hash)
+                    .filter(|record| record.expires.is_none_or(|t| t > timestamp()))
+                    .map(|r| r.value.clone()));
             }
-            Operation::Set { key, value } => {
+            Operation::Set { key, value, ttl_ms } => {
+                let expires = ttl_ms.map(|ttl| timestamp().saturating_add(ttl));
+                let value = Record {
+                    key: key.clone(),
+                    value,
+                    expires,
+                };
                 if serde_json::to_vec(&value).map_err(|e| e.to_string())?.len()
                     > super::MAX_LINE_BYTES - 256
                 {
@@ -61,33 +84,58 @@ impl Storage {
                 if store.values.get(&hash) != Some(&value) {
                     store.values.insert(hash, value);
                     store.dirty.insert(hash);
+                    self.changed = true;
                 }
             }
             Operation::Delete { key } => {
                 let hash = blake3::hash(key.as_bytes());
                 if store.values.remove(&hash).is_some() {
                     store.dirty.insert(hash);
+                    self.changed = true;
                 }
             }
-            Operation::Flush => store
-                .flush()
-                .map_err(|e| format!("Storage {strategy}: {e}"))?,
+            Operation::Flush => store.flush().map_err(|e| format!("State: {e}"))?,
         }
         Ok(None)
     }
 
     pub fn flush(&mut self) -> Result<(), String> {
-        let mut errors = Vec::new();
-        for (strategy, store) in &mut self.stores {
-            if let Err(error) = store.flush() {
-                errors.push(format!("Storage {strategy}: {error}"));
-            }
+        if let Some(store) = &mut self.store {
+            store.values.retain(|hash, record| {
+                let keep = record.expires.is_none_or(|t| t > timestamp());
+                if !keep {
+                    store.dirty.insert(*hash);
+                }
+                keep
+            });
+            store.flush().map_err(|e| format!("State: {e}"))?;
         }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors.join("\n"))
+        Ok(())
+    }
+
+    pub fn changed(&self) -> bool {
+        self.changed || self.next_expiry.is_some_and(|t| t <= timestamp())
+    }
+
+    pub fn snapshot(&mut self) -> std::collections::BTreeMap<String, Value> {
+        let now = timestamp();
+        self.changed = false;
+        self.next_expiry = None;
+        let mut snapshot = std::collections::BTreeMap::new();
+        if let Some(store) = &mut self.store {
+            store.values.retain(|hash, record| {
+                if let Some(expiry) = record.expires {
+                    if expiry <= now {
+                        store.dirty.insert(*hash);
+                        return false;
+                    }
+                    self.next_expiry = Some(self.next_expiry.unwrap_or(expiry).min(expiry));
+                }
+                snapshot.insert(record.key.clone(), record.value.clone());
+                true
+            });
         }
+        snapshot
     }
 }
 

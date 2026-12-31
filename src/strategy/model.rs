@@ -1,10 +1,8 @@
-use super::expression::{Expr, ValueType};
 use crate::{
-    controller::events::ObservationCondition,
+    perception::types::{CaptureTarget, ImageCondition, Region},
     reaction::sdk_types::{ClickRepeatOption, ScreenPoint, UiCondition},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -21,13 +19,23 @@ pub(crate) enum TipText {
     Dynamic(Script),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Lifetime {
+    #[default]
+    WhileActive,
+    Timed,
+    UntilDismissed,
+    Persistent,
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Presentation {
+    #[serde(default)]
+    pub lifetime: Lifetime,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub when: Option<Expr>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub bindings: Vec<Input>,
+    pub duration_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<TipText>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -40,11 +48,50 @@ pub(crate) struct Presentation {
     pub icon: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum MatchMode {
+    All,
+    Any,
+    None,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Group {
+    pub mode: MatchMode,
+    pub conditions: Vec<Condition>,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(untagged)]
-pub(crate) enum Trigger {
-    Schedule(Schedule),
-    Condition(UiCondition),
+pub(crate) enum Condition {
+    Image(ImageCondition),
+    Predicate(Predicate),
+    Group(Group),
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) enum Predicate {
+    Text {
+        #[serde(default)]
+        target: CaptureTarget,
+        region: Region,
+        contains: String,
+    },
+    Script {
+        module: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        export: Option<String>,
+    },
+}
+
+fn period() -> u64 {
+    300
+}
+fn once() -> u32 {
+    1
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -54,15 +101,38 @@ pub(crate) enum Trigger {
     rename_all_fields = "camelCase",
     deny_unknown_fields
 )]
-pub(crate) enum Schedule {
+pub(crate) enum Trigger {
     Interval {
         seconds: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
         show_time: Option<u64>,
     },
+    Condition {
+        group: Group,
+        #[serde(default = "period")]
+        poll_interval_ms: u64,
+        #[serde(default = "once")]
+        confirm: u32,
+        #[serde(default = "once")]
+        release: u32,
+        #[serde(default)]
+        cooldown_ms: u64,
+    },
+    Delay {
+        duration_ms: u64,
+    },
     Hotkey {
         key: String,
     },
+}
+
+impl Trigger {
+    pub fn priority(&self) -> i32 {
+        match self {
+            Self::Condition { .. } | Self::Delay { .. } => 100,
+            _ => 0,
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -99,55 +169,50 @@ pub(crate) enum StepAction {
     Log {
         message: String,
     },
-    Set {
-        variable: String,
-        value: Expr,
-    },
-    Branch {
-        condition: Expr,
-        then: Vec<Step>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        otherwise: Vec<Step>,
-    },
     Script {
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        inputs: Vec<Input>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        outputs: Vec<Output>,
         module: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         export: Option<String>,
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum RunOn {
+    #[default]
+    Manual,
+    Enter,
+    Active,
+    Leave,
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Declaration {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub variables: Vec<Variable>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub flows: Vec<Flow>,
+pub(crate) struct Reaction {
+    #[serde(default)]
+    pub on: RunOn,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repeat_ms: Option<u64>,
+    pub steps: Vec<Step>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Task {
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub trigger: Option<Trigger>,
+    pub priority: Option<i32>,
+    pub trigger: Trigger,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub hotkey: Option<String>,
-    #[serde(default)]
-    pub tip: Presentation,
-    #[serde(default)]
-    pub steps: Vec<Step>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub observations: BTreeMap<String, ObservationCondition>,
+    pub tip: Option<Presentation>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub timer_ms: Option<u64>,
+    pub reaction: Option<Reaction>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub on_start: Option<Script>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub on_observation: Option<Script>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub on_timer: Option<Script>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub on_selected: Option<Script>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -158,59 +223,35 @@ pub(crate) struct Declaration {
     pub on_stop: Option<Script>,
 }
 
+impl Task {
+    pub fn new(id: String) -> Self {
+        Self {
+            id,
+            name: None,
+            priority: None,
+            trigger: Trigger::Interval {
+                seconds: 60,
+                show_time: Some(5),
+            },
+            tip: Some(Presentation::default()),
+            reaction: None,
+            on_start: None,
+            on_selected: None,
+            on_completed: None,
+            on_failed: None,
+            on_stop: None,
+        }
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Collection {
-    pub strategies: Vec<Declaration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub tasks: Vec<Task>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Variable {
-    pub name: String,
-    #[serde(rename = "type")]
-    pub ty: ValueType,
-    #[serde(default)]
-    pub initial: serde_json::Value,
-    #[serde(default)]
-    pub persist: bool,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Input {
-    pub name: String,
-    pub value: Expr,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Output {
-    pub name: String,
-    #[serde(rename = "type")]
-    pub ty: ValueType,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) enum Event {
-    Start,
-    Timer {
-        #[serde(rename = "periodMs")]
-        period_ms: u64,
-    },
-    Observation {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        name: Option<String>,
-    },
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Flow {
-    pub id: String,
-    pub on: Event,
-    pub steps: Vec<Step>,
 }

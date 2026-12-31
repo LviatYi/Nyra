@@ -3,9 +3,9 @@ import {readSync, writeSync} from "node:fs";
 import {fileURLToPath} from "node:url";
 import {loadProject} from "./project";
 import distribution from "./bun.json";
-import {createContext as createSdkContext, type NyraContext, type Scalar, type StoredValue} from "./sdk";
+import {createContext as createSdkContext, type NyraContext, type StoredValue} from "./sdk";
 
-const protocolVersion = 10;
+const protocolVersion = 11;
 type Project = Awaited<ReturnType<typeof loadProject>>;
 let project: Project;
 const exit: (code: number) => never = process.exit.bind(process);
@@ -86,14 +86,13 @@ function captureSourceLine(): number {
 }
 
 function createStorage(strategyId: string) {
-    function request(kind: string, key?: string, value?: StoredValue) {
+    function request(kind: string, key?: string, value?: StoredValue, ttlMs?: number) {
         if (kind !== "flush" && (typeof key !== "string" || !key)) {
             throw new Error("Expected a non-empty storage key");
         }
-        if ((kind === "set" || kind === "variable") && value === undefined) throw new Error("Cannot store undefined");
-        writeMessage(kind === "variable"
-            ? {version: protocolVersion, event: "variable", strategyId, key, value}
-            : {version: protocolVersion, event: "storage", strategyId, operation: {kind, key, value}});
+        if (kind === "set" && value === undefined) throw new Error("Cannot store undefined");
+        if (ttlMs !== undefined && (!Number.isSafeInteger(ttlMs) || ttlMs <= 0)) throw new Error("Invalid TTL");
+        writeMessage({version: protocolVersion, event: "storage", strategyId, operation: {kind, key, value, ttlMs}});
         const result = JSON.parse(readLine());
         if (result.version !== protocolVersion || result.event !== "storageResult" || typeof result.ok !== "boolean") {
             throw new Error("Invalid storage response");
@@ -102,9 +101,8 @@ function createStorage(strategyId: string) {
         return result.value;
     }
     return Object.freeze({
-        setVariable: (key: string, value: Scalar) => request("variable", key, value),
         get: (key: string) => request("get", key),
-        set: (key: string, value: StoredValue) => request("set", key, value),
+        set: (key: string, value: StoredValue, ttlMs?: number) => request("set", key, value, ttlMs),
         delete: (key: string) => request("delete", key),
         flush: () => request("flush"),
     });
@@ -120,7 +118,7 @@ function receive(): any {
         const parent = activeRun;
         activeRun = callback === "execute" ? {runId, nextRequestId} : undefined;
         try {
-            const value = project.invoke(binding, payload, message.variables, activeRun && createContext(activeRun));
+            const value = project.invoke(binding, payload, message.activation, activeRun && createContext(activeRun));
             writeMessage({...reply, value});
         } catch (error) {
             writeMessage({...reply, error: errorText(error)});

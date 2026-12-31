@@ -13,7 +13,7 @@ import type {
 
 export type {
     ActionStep, AfterAction, CaptureTarget, DelayCondition, InputAction,
-    ImageAnchor, ImagePosition, MonitorConfig, PositionUnit, Region, ScreenPoint, TextObservation,
+    ImageAnchor, ImagePosition, MonitorConfig, PositionUnit, Region, ScreenPoint,
 } from "./context";
 
 /** Position and region are mutually exclusive. */
@@ -28,30 +28,45 @@ export type UiCondition = DelayCondition | ImageCondition;
 export type StoredValue = string | number | boolean | null | StoredValue[] | { [key: string]: StoredValue };
 
 export interface StrategyStore {
-    get(key: string): StoredValue | undefined;
+    get<T = StoredValue>(key: string): T | undefined;
 
-    set(key: string, value: StoredValue): void;
+    set(key: string, value: StoredValue, ttlMs?: number): void;
 
     delete(key: string): void;
 
     flush(): void;
 }
 
-export type Scalar = boolean | number | string;
-
-export interface StrategyState {
-    readonly variables: Readonly<Record<string, Scalar | null>>;
-    setVariable(name: string, value: Scalar): void;
-    readonly strategyId: string;
-    readonly storage: StrategyStore;
+export interface Sample {
+    readonly matched: boolean | null;
+    readonly text: string | null;
+    readonly capturedAt: number;
 }
 
-export type StepContext<Inputs = Record<string, Scalar | null>> = NyraContext & StrategyState & {
-    readonly stepId: string;
-    readonly inputs: Readonly<Inputs>;
+export interface StrategyState {
+    readonly state: StrategyStore;
+    readonly storage: StrategyStore;
+    readonly strategyId: string;
+    readonly taskId: string;
+    readonly capturedAt: number;
+    readonly triggeredAt: number | null;
+    readonly samples: readonly Sample[];
+    readonly active: boolean;
+}
+
+export type TipContext = Omit<StrategyState, "state" | "storage"> & {
+    readonly state: Pick<StrategyStore, "get">;
+    readonly storage: Pick<StrategyStore, "get">;
 };
-export type ScriptStep<Inputs = Record<string, Scalar | null>, Outputs = boolean | void> =
-    (ctx: StepContext<Inputs>) => Outputs;
+
+export type Detector = (ctx: StrategyState, event: {index: number}) => boolean | null;
+export type TipText = (ctx: TipContext) => string;
+
+export type StepContext = NyraContext & StrategyState & {
+    readonly stepId: string;
+    readonly outputs: Readonly<Record<string, StoredValue>>;
+};
+export type ScriptStep = (ctx: StepContext) => boolean | void | Record<string, StoredValue>;
 
 export type ObservationStatus = "matched" | "notMatched" | "unknown" | "error";
 

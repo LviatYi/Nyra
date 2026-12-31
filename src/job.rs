@@ -19,23 +19,22 @@ pub enum Job {
         interval: JobTick,
         show_time: Option<JobTick>,
     },
-    Initiative {
+    Condition {
         tip: Tip,
-        condition: crate::reaction::sdk_types::UiCondition,
     },
 }
 
 impl Job {
     pub fn tip_mut(&mut self) -> &mut Tip {
         match self {
-            Self::Interval { tip, .. } | Self::Initiative { tip, .. } => tip,
+            Self::Interval { tip, .. } | Self::Condition { tip, .. } => tip,
         }
     }
 
     pub fn tip(&self) -> &Tip {
         match self {
             Self::Interval { tip, .. } => tip,
-            Self::Initiative { tip, .. } => tip,
+            Self::Condition { tip, .. } => tip,
         }
     }
 }
@@ -78,10 +77,6 @@ pub struct Jobs {
 pub struct JobConfig(pub Jobs);
 
 impl JobConfig {
-    pub fn is_empty(&self) -> bool {
-        self.0.jobs.is_empty()
-    }
-
     /// Returns the configured color or the palette color assigned to this job position.
     pub fn resolved_color_at(&self, job_index: usize) -> &str {
         self.0.jobs[job_index]
