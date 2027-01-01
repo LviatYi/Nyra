@@ -138,9 +138,9 @@ impl Runtime<'_> {
                 self.host.impressions,
             )?);
         }
-        for index in 0..jobs.jobs.len() {
-            self.invoke(index, Hook::OnStart, Value::Null)??;
-        }
+        // for index in 0..jobs.jobs.len() {
+        //     self.invoke(index, Hook::OnStart, Value::Null)??;
+        // }
         for (index, job) in jobs.jobs.iter_mut().enumerate() {
             if matches!(
                 self.registry.entries[index].trigger,
@@ -206,9 +206,9 @@ impl Runtime<'_> {
         self.source = EventSource::default();
         self.stopping = Some(Instant::now());
         for index in 0..self.registry.entries.len() {
-            if let Err(error) = self.invoke(index, Hook::OnStop, Value::Null)? {
-                eprintln!("[Strategy {index}] {error}");
-            }
+            // if let Err(error) = self.invoke(index, Hook::OnStop, Value::Null)? {
+            //     eprintln!("[Strategy {index}] {error}");
+            // }
         }
         if self.host.input.is_none() {
             return Ok(());
@@ -372,23 +372,24 @@ impl Runtime<'_> {
             _slot: slot,
         });
         let event = json!({"runId": run_id});
-        let selection = self.invoke(index, Hook::OnSelected, event.clone())?;
-        let mut state = match selection {
-            Ok(Value::Bool(false)) => RunState::Skipped,
-            Err(error) => RunState::ScriptFailed(error),
-            Ok(_) => self.execute_plan(index, run_id)?,
-        };
+        // let selection: Result<Value, String> = self.invoke(index, Hook::OnSelected, event.clone())?;
+        let mut state = self.execute_plan(index, run_id)?;
+        // let mut state = match selection {
+        //     Ok(Value::Bool(false)) => RunState::Skipped,
+        //     Err(error) => RunState::ScriptFailed(error),
+        //     Ok(_) => self.execute_plan(index, run_id)?,
+        // };
         match &state {
             RunState::Completed => {
-                if let Err(error) = self.invoke(index, Hook::OnCompleted, event)? {
-                    state = RunState::ScriptFailed(error);
-                }
+                // if let Err(error) = self.invoke(index, Hook::OnCompleted, event)? {
+                //     state = RunState::ScriptFailed(error);
+                // }
             }
             RunState::ScriptFailed(error) => {
                 let failure = json!({"runId": run_id, "error": error});
-                if let Err(hook_error) = self.invoke(index, Hook::OnFailed, failure)? {
-                    eprintln!("[Reaction {run_id}] {hook_error}");
-                }
+                // if let Err(hook_error) = self.invoke(index, Hook::OnFailed, failure)? {
+                //     eprintln!("[Reaction {run_id}] {hook_error}");
+                // }
             }
             _ => {}
         }

@@ -18,15 +18,15 @@ use std::{
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Hook {
-    OnStart,
+    // OnStart,
     Detect,
-    OnSelected,
+    // OnSelected,
     Execute,
-    OnCompleted,
-    OnFailed,
+    // OnCompleted,
+    // OnFailed,
     TipText,
     Visible,
-    OnStop,
+    // OnStop,
 }
 
 #[derive(Serialize)]
