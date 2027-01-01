@@ -147,7 +147,7 @@ fn launch() -> Result<(), String> {
         return Err("Editor mode requires a strategy file without run or watch options".into());
     }
     let base_dir = entry.parent().ok_or("Expected a project file")?;
-    let impressions = perception::ImpressionStore::open(base_dir.join(".nyra-impressions.json"));
+    let impressions = perception::ImpressionStore::open(base_dir);
     if edit {
         let editor = editor::Editor::load(&entry, selected)?;
         return run(
@@ -166,16 +166,16 @@ fn launch() -> Result<(), String> {
     let (mut runner, jobs) =
         ReactionRunner::new(&entry, script, impressions.clone(), interactive, debug)?;
     if standalone {
-        return run_once(&mut runner, "standalone");
+        return run_once(&mut runner, "standalone", &impressions);
     }
     if let Some(id) = strategy {
-        run_once(&mut runner, &id)?;
+        run_once(&mut runner, &id, &impressions)?;
         if watch.is_none() {
             return runner.shutdown();
         }
     }
     if let Some(duration) = watch {
-        watch_tip_text(&mut runner, jobs, duration)?;
+        watch_tip_text(&mut runner, jobs, duration, &impressions)?;
         return runner.shutdown();
     }
     run(
@@ -191,6 +191,7 @@ fn watch_tip_text(
     runner: &mut ReactionRunner,
     jobs: Jobs,
     duration: std::time::Duration,
+    impressions: &perception::ImpressionStore,
 ) -> Result<(), String> {
     let mut config = JobConfig(jobs);
     let mut manager = controller::JobManager::default();
@@ -198,6 +199,7 @@ fn watch_tip_text(
     let mut shown = None;
     let start = std::time::Instant::now();
     while start.elapsed() < duration {
+        impressions.save_if_due();
         runner.poll();
         if let RunState::Failed(error) = runner.status().state {
             return Err(error);
@@ -217,10 +219,15 @@ fn watch_tip_text(
     Ok(())
 }
 
-fn run_once(runner: &mut ReactionRunner, id: &str) -> Result<(), String> {
+fn run_once(
+    runner: &mut ReactionRunner,
+    id: &str,
+    impressions: &perception::ImpressionStore,
+) -> Result<(), String> {
     let run_id = runner.start(id)?;
     println!("[Reaction {run_id}] Running {id}");
     while runner.is_busy() {
+        impressions.save_if_due();
         runner.poll();
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -354,7 +361,8 @@ fn run(
                     ..default()
                 }),
         )
-        .add_plugins(perception::ImpressionPlugin(impressions))
+        .insert_resource(impressions)
+        .add_systems(Update, perception::save_impressions)
         .add_plugins(ControllerPlugin)
         .add_plugins(SensoryPlugin)
         .add_plugins(ReactionPlugin);

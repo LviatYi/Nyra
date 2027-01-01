@@ -5,7 +5,7 @@ pub(crate) use text::TextReader;
 mod scaled;
 pub(crate) mod selector;
 pub(crate) mod types;
-pub(crate) use impression::{ImpressionPlugin, ImpressionStore};
+pub(crate) use impression::{ImpressionStore, save_impressions};
 
 use std::{fs, path::Path};
 pub(super) use types::Region;

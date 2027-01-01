@@ -269,16 +269,20 @@ fn start_reload(world: &mut World) {
     let entry = world.resource::<Entry>();
     let debug = entry.1;
     let base = path.parent().unwrap().to_owned();
-    let shared = (entry.0.parent() == Some(base.as_path()))
-        .then(|| world.resource::<ImpressionStore>().clone());
+    let switching_directory = entry.0.parent() != Some(base.as_path());
+    let current = world.resource::<ImpressionStore>().clone();
     let previous = world.remove_resource::<ReactionRunner>();
     let target = path.clone();
     let task = thread::spawn(move || {
         if let Some(mut runner) = previous {
             runner.shutdown()?;
         }
-        let store =
-            shared.unwrap_or_else(|| ImpressionStore::open(base.join(".nyra-impressions.json")));
+        let store = if switching_directory {
+            current.flush();
+            ImpressionStore::open(&base)
+        } else {
+            current
+        };
         let (runner, jobs) = ReactionRunner::new(&target, None, store.clone(), true, debug)?;
         Ok((runner, jobs, store))
     });
@@ -480,7 +484,12 @@ fn interact(
     }
 }
 
-fn execute(editor: &mut Editor, action: Action, owner: HWND) -> Result<(), String> {
+fn execute(
+    editor: &mut Editor,
+    action: Action,
+    owner: HWND,
+    impressions: &ImpressionStore,
+) -> Result<(), String> {
     let index = editor.selected;
     match action {
         Action::New | Action::Open => {
@@ -526,7 +535,7 @@ fn execute(editor: &mut Editor, action: Action, owner: HWND) -> Result<(), Strin
             }
         }
         Action::Preview => {
-            let store = ImpressionStore::open(editor.doc.base().join(".nyra-impressions.json"));
+            let store = impressions.for_directory(editor.doc.base());
             let result = platform::without_window(owner, || editor.preview(&store))?;
             editor.status = result;
             editor.error = false;
@@ -548,6 +557,7 @@ fn process(
     _main_thread: NonSendMarker,
     mut commands: Commands,
     mut state: ResMut<Editor>,
+    impressions: Res<ImpressionStore>,
     runner: Option<Res<ReactionRunner>>,
     mut mode: ResMut<OverlayPresentation>,
     mut focus: ResMut<InputFocus>,
@@ -631,7 +641,7 @@ fn process(
         }
         return;
     }
-    match execute(&mut state, action, owner) {
+    match execute(&mut state, action, owner, &impressions) {
         Ok(()) if action == Action::Apply => {
             focus.clear();
             state.status = "正在应用策略…".into();
