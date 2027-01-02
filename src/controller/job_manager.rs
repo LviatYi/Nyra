@@ -1,9 +1,9 @@
 use crate::{
     job::{Job, JobConfig},
-    reaction::ReactionRunner,
+    strategy::{Strategy, TipLifetime, Trigger},
 };
 use bevy::prelude::*;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const CONDITION_ROTATION: Duration = Duration::from_secs(5);
 
@@ -43,6 +43,11 @@ enum JobUpdate {
 
 #[derive(Default)]
 struct JobRuntimeState {
+    priority: i32,
+    hidden: bool,
+    eligible: bool,
+    interval: bool,
+    expires: Option<Instant>,
     finished_at: Option<Duration>,
     remaining: Option<Duration>,
     last_turn: Option<Duration>,
@@ -51,14 +56,62 @@ struct JobRuntimeState {
 #[derive(Resource, Default)]
 pub(crate) struct JobManager {
     jobs: Vec<JobRuntimeState>,
-    eligible: std::collections::BTreeSet<usize>,
-    hidden: std::collections::BTreeSet<usize>,
-    priorities: Vec<i32>,
 }
 
 impl JobManager {
+    pub(crate) fn register(&mut self, priority: i32, interval: bool, hidden: bool) {
+        self.jobs.push(JobRuntimeState {
+            priority,
+            interval,
+            eligible: interval && !hidden,
+            hidden,
+            ..Default::default()
+        });
+    }
+
+    pub(crate) fn eligible(&self, i: usize) -> bool {
+        self.jobs[i].eligible
+    }
+
+    pub(crate) fn set_hidden(&mut self, i: usize, hidden: bool) {
+        self.jobs[i].hidden = hidden;
+    }
+
+    pub(crate) fn show(&mut self, i: usize, task: &Strategy) {
+        let Some(tip) = &task.presentation else {
+            return;
+        };
+        let slot = &mut self.jobs[i];
+        slot.eligible = true;
+        let timeout = match tip.lifetime {
+            TipLifetime::Timed => tip.duration_ms,
+            TipLifetime::WhileActive if matches!(task.trigger, Trigger::Hotkey { .. }) => {
+                Some(5000)
+            }
+            _ => None,
+        };
+        slot.expires = timeout.map(|ms| Instant::now() + Duration::from_millis(ms));
+    }
+
+    pub(crate) fn dismiss(&mut self, i: usize) {
+        let slot = &mut self.jobs[i];
+        if !slot.interval {
+            slot.eligible = false;
+            slot.expires = None;
+        }
+    }
+
+    pub(super) fn expire(&mut self, now: Instant) {
+        for slot in &mut self.jobs {
+            if slot.expires.is_some_and(|time| time <= now) {
+                slot.eligible = false;
+                slot.expires = None;
+            }
+        }
+    }
+
     fn rank(&self, i: usize) -> i32 {
-        self.priorities.get(i).copied().unwrap_or_default()
+        self.jobs[i].priority
     }
 
     fn eval_update_at(
@@ -68,7 +121,9 @@ impl JobManager {
         now: Duration,
     ) -> JobUpdate {
         let jobs = &config.0.jobs;
-        self.jobs.resize_with(jobs.len(), JobRuntimeState::default);
+        if self.jobs.len() < jobs.len() {
+            self.jobs.resize_with(jobs.len(), JobRuntimeState::default);
+        }
         let active = state
             .active_job
             .as_ref()
@@ -81,12 +136,12 @@ impl JobManager {
             let slot = &mut self.jobs[i];
             match &jobs[i] {
                 Job::Condition { .. } => {
-                    holding = self.eligible.contains(&i)
-                        && !self.hidden.contains(&i)
+                    holding = slot.eligible
+                        && !slot.hidden
                         && now < a.started_at.saturating_add(CONDITION_ROTATION);
                 }
                 Job::Interval { .. } => {
-                    if self.hidden.contains(&i) {
+                    if slot.hidden {
                         slot.remaining = None;
                     } else if a.ends_at.is_some_and(|end| end > now) {
                         holding = true;
@@ -102,10 +157,10 @@ impl JobManager {
         for (i, job) in jobs.iter().enumerate() {
             let rank = self.rank(i);
             let slot = &mut self.jobs[i];
-            let hidden = self.hidden.contains(&i);
+            let hidden = slot.hidden;
             let ready = match job {
                 Job::Condition { .. } => {
-                    if !self.eligible.contains(&i) || hidden {
+                    if !slot.eligible || hidden {
                         slot.last_turn = None;
                         continue;
                     }
@@ -182,37 +237,6 @@ impl JobManager {
             ends_at,
         }))
     }
-
-    fn sync(&mut self, runner: &ReactionRunner, config: &mut JobConfig) {
-        let mut updates = runner.updates.lock().unwrap();
-        self.eligible.clone_from(&updates.eligible);
-        self.hidden.clone_from(&updates.hidden);
-        self.priorities.clone_from(&updates.priorities);
-        for (index, text) in updates.tip_text.drain() {
-            config.0.jobs[index].tip_mut().text = text;
-        }
-    }
-
-    pub(crate) fn watch(
-        &mut self,
-        runner: &ReactionRunner,
-        config: &mut JobConfig,
-        state: &mut ActiveJobState,
-        now: Duration,
-    ) {
-        self.sync(runner, config);
-        if let JobUpdate::Replace(next) = self.eval_update_at(config, state, now) {
-            state.active_job = next;
-        }
-    }
-}
-
-pub(super) fn apply_updates(
-    runner: Res<ReactionRunner>,
-    mut manager: ResMut<JobManager>,
-    mut jobs: ResMut<JobConfig>,
-) {
-    manager.sync(&runner, &mut jobs);
 }
 
 pub(super) fn process_jobs(

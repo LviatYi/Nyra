@@ -15,7 +15,9 @@ use std::{
 
 use crate::controller::ControllerPlugin;
 use crate::job::{JobConfig, Jobs};
-use crate::reaction::{DebugOptions, GlobalHotkeys, ReactionPlugin, ReactionRunner, RunState};
+use crate::reaction::{
+    DebugOptions, GlobalHotkeys, Loaded, ReactionPlugin, ReactionRunner, RunState,
+};
 use crate::sensation::{SensoryPlugin, editor};
 use bevy::{
     prelude::*,
@@ -150,62 +152,47 @@ fn launch() -> Result<(), String> {
     let impressions = perception::ImpressionStore::open(base_dir);
     if edit {
         let editor = editor::Editor::load(&entry, selected)?;
-        return run(
-            Jobs { jobs: Vec::new() },
-            None,
-            impressions,
-            editor::Entry(entry, debug),
-            Some(editor),
-        );
+        return run(None, impressions, editor::Entry(entry, debug), Some(editor));
     }
     let standalone = script.is_some();
     if standalone && watch.is_some() {
         return Err("--watch-seconds requires a strategy project".into());
     }
     let interactive = !standalone && (strategy.is_none() || watch.is_some());
-    let (mut runner, jobs) =
-        ReactionRunner::new(&entry, script, impressions.clone(), interactive, debug)?;
-    if standalone {
-        return run_once(&mut runner, "standalone", &impressions);
-    }
-    if let Some(id) = strategy {
-        run_once(&mut runner, &id, &impressions)?;
-        if watch.is_none() {
-            return runner.shutdown();
+    let loaded = Loaded::open(&entry, script, impressions.clone(), interactive, debug)?;
+    if standalone || strategy.is_some() || watch.is_some() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<sensation::tip_overlay::OverlayPresentation>()
+            .insert_resource(impressions)
+            .add_systems(Update, perception::save_impressions)
+            .add_plugins(ControllerPlugin);
+        loaded.install(app.world_mut());
+        if standalone {
+            run_once(&mut app, "standalone")?;
+        } else if let Some(id) = strategy {
+            run_once(&mut app, &id)?;
         }
+        if let Some(duration) = watch {
+            watch_tip_text(&mut app, duration)?;
+        }
+        return app.world_mut().resource_mut::<ReactionRunner>().shutdown();
     }
-    if let Some(duration) = watch {
-        watch_tip_text(&mut runner, jobs, duration, &impressions)?;
-        return runner.shutdown();
-    }
-    run(
-        jobs,
-        Some(runner),
-        impressions,
-        editor::Entry(entry, debug),
-        None,
-    )
+    run(Some(loaded), impressions, editor::Entry(entry, debug), None)
 }
 
-fn watch_tip_text(
-    runner: &mut ReactionRunner,
-    jobs: Jobs,
-    duration: std::time::Duration,
-    impressions: &perception::ImpressionStore,
-) -> Result<(), String> {
-    let mut config = JobConfig(jobs);
-    let mut manager = controller::JobManager::default();
-    let mut state = controller::ActiveJobState::default();
+fn watch_tip_text(app: &mut App, duration: std::time::Duration) -> Result<(), String> {
     let mut shown = None;
     let start = std::time::Instant::now();
     while start.elapsed() < duration {
-        impressions.save_if_due();
-        runner.poll();
-        if let RunState::Failed(error) = runner.status().state {
-            return Err(error);
+        app.update();
+        let world = app.world();
+        if let RunState::Failed(error) = world.resource::<ReactionRunner>().status() {
+            return Err(error.clone());
         }
-        manager.watch(runner, &mut config, &mut state, start.elapsed());
-        let current = state
+        let config = world.resource::<JobConfig>();
+        let current = world
+            .resource::<controller::ActiveJobState>()
             .current_index()
             .map(|i| (i, config.0.jobs[i].tip().text.clone()));
         if shown != current {
@@ -214,38 +201,34 @@ fn watch_tip_text(
             }
             shown = current;
         }
-        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
     Ok(())
 }
 
-fn run_once(
-    runner: &mut ReactionRunner,
-    id: &str,
-    impressions: &perception::ImpressionStore,
-) -> Result<(), String> {
-    let run_id = runner.start(id)?;
+fn run_once(app: &mut App, id: &str) -> Result<(), String> {
+    let run_id = app.world_mut().resource_mut::<ReactionRunner>().start(id)?;
     println!("[Reaction {run_id}] Running {id}");
-    while runner.is_busy() {
-        impressions.save_if_due();
-        runner.poll();
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    match runner.status().state {
-        RunState::Completed | RunState::Skipped => {
-            if let Some((_, text)) = runner.take_tip_text() {
-                println!("{text}");
+    loop {
+        app.update();
+        let runner = app.world().resource::<ReactionRunner>();
+        match runner.status() {
+            RunState::Completed | RunState::Skipped => {
+                if let Some(text) = runner.tip_text() {
+                    println!("{text}");
+                }
+                let result = if runner.status() == &RunState::Skipped {
+                    "SKIPPED"
+                } else {
+                    "COMPLETED"
+                };
+                println!("[Reaction {run_id}] {result}");
+                return Ok(());
             }
-            let result = if runner.status().state == RunState::Skipped {
-                "SKIPPED"
-            } else {
-                "COMPLETED"
-            };
-            println!("[Reaction {run_id}] {result}");
-            Ok(())
+            RunState::ScriptFailed(error) | RunState::Failed(error) => return Err(error.clone()),
+            RunState::Running => std::thread::sleep(std::time::Duration::from_millis(10)),
+            RunState::Idle => return Err("Reaction runner did not start".into()),
         }
-        RunState::ScriptFailed(error) | RunState::Failed(error) => Err(error),
-        _ => Err("Reaction runner did not exit normally".into()),
     }
 }
 
@@ -298,8 +281,7 @@ fn configure_render_environment() {
 }
 
 fn run(
-    config: Jobs,
-    runner: Option<ReactionRunner>,
+    loaded: Option<Loaded>,
     impressions: perception::ImpressionStore,
     entry: editor::Entry,
     editor: Option<editor::Editor>,
@@ -315,15 +297,16 @@ fn run(
         assets.file_path = asset_dir.to_string_lossy().into_owned();
     }
     let mut app = App::new();
-    if let Some(runner) = runner {
-        app.insert_resource(runner);
+    if let Some(loaded) = loaded {
+        loaded.install(app.world_mut());
+    } else {
+        app.insert_resource(JobConfig(Jobs { jobs: Vec::new() }));
     }
     if let Some(editor) = editor {
         app.insert_resource(editor)
             .insert_resource(sensation::tip_overlay::OverlayPresentation::Editor);
     }
     app.insert_resource(ClearColor(Color::NONE))
-        .insert_resource(JobConfig(config))
         .insert_resource(menu_actions)
         .insert_resource(entry)
         .add_plugins(

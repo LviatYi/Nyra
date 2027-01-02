@@ -37,7 +37,7 @@ pub(crate) struct Binding {
     export: String,
 }
 
-pub(crate) type Plan = std::sync::Arc<[(String, Operation)]>;
+pub(crate) type Plan = Vec<(String, Operation)>;
 
 pub(crate) enum Operation {
     Native(StepAction),
@@ -91,13 +91,6 @@ pub(crate) struct Strategy {
     pub steps: Plan,
     pub on: RunOn,
     pub repeat_ms: Option<u64>,
-    pub text: String,
-}
-
-impl Strategy {
-    pub fn has(&self, hook: Hook) -> bool {
-        self.callbacks.contains_key(&hook)
-    }
 }
 
 #[derive(Default)]
@@ -168,7 +161,7 @@ impl Project {
                     "tasks[{index}] requires a unique non-empty id: {id}"
                 ));
             }
-            let (mut strategy, job) = declaration
+            let (strategy, job) = declaration
                 .compile(exists, &mut bindings)
                 .map_err(|error| format!("Task '{id}': {error}"))?;
             if let Some(reaction) = &job.tip().reaction {
@@ -179,9 +172,7 @@ impl Project {
                     return Err(format!("Conflicting global hotkey {}", reaction.hotkey));
                 }
             }
-            if standalone {
-                strategy.text.clear();
-            } else {
+            if !standalone {
                 jobs.push(job);
             }
             registry.entries.push(strategy);
@@ -305,7 +296,7 @@ impl Step {
             };
             plan.push((id, operation));
         }
-        Ok(plan.into())
+        Ok(plan)
     }
 }
 
@@ -441,7 +432,7 @@ impl Task {
                 id: self.id.clone(),
             });
         let tip = Tip {
-            text: text.clone(),
+            text,
             color: self.tip.as_ref().and_then(|p| p.color.clone()),
             icon: self.tip.as_ref().and_then(|p| p.icon.clone()),
             reaction: shortcut,
@@ -466,7 +457,6 @@ impl Task {
                 detectors,
                 rule,
                 steps,
-                text,
             },
             job,
         ))

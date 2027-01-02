@@ -1,14 +1,15 @@
 use std::time::{Duration, Instant};
 
 use crate::perception::ImageCondition;
+use bevy::tasks::{AsyncComputeTaskPool, IoTaskPool};
 
 use super::{
     ActionStep, AfterAction, InputAction, POLL_INTERVAL, ScreenPoint, SdkExecution, UiCondition,
     click_screen, log_in_reaction,
 };
 
-pub(super) fn execute_action(
-    execution: &SdkExecution<'_>,
+pub(super) async fn execute_action(
+    execution: &SdkExecution,
     run_id: &str,
     source: &str,
     step: ActionStep,
@@ -21,20 +22,24 @@ pub(super) fn execute_action(
         return Err("Operation message cannot exceed 2000 UTF-16 code units".into());
     }
     if let Some(before) = step.before {
-        wait_condition(execution, before).map_err(|error| format!("Before action: {error}"))?;
+        wait_condition(execution, before)
+            .await
+            .map_err(|error| format!("Before action: {error}"))?;
     }
     let description = match step.action {
         InputAction::Click(input) => {
             let point = input.point;
             if let Some(repeat) = input.repeat {
                 for i in 0..repeat.count {
-                    click_screen(execution, &point)?;
+                    click(execution, &point).await?;
                     if i < repeat.count - 1 {
-                        execution.delay(Duration::from_millis(repeat.interval_ms))?;
+                        execution
+                            .delay(Duration::from_millis(repeat.interval_ms))
+                            .await?;
                     }
                 }
             } else {
-                click_screen(execution, &point)?;
+                click(execution, &point).await?;
             }
             Some(format!("CLICK AT ({}, {})", point.x, point.y))
         }
@@ -42,7 +47,15 @@ pub(super) fn execute_action(
             let from = input.from;
             let to = input.to;
             let duration_ms = input.duration_ms;
-            drag_screen(execution, &from, &to, Duration::from_millis(duration_ms))?;
+            // Keep the press/move/release sequence together even if UI updates stall.
+            let worker = execution.clone();
+            let start = from.clone();
+            let end = to.clone();
+            IoTaskPool::get()
+                .spawn(async move {
+                    drag_screen(&worker, &start, &end, Duration::from_millis(duration_ms))
+                })
+                .await?;
             Some(format!(
                 "DRAG FROM ({}, {}) TO ({}, {})",
                 from.x, from.y, to.x, to.y
@@ -52,13 +65,14 @@ pub(super) fn execute_action(
             if input.message.encode_utf16().count() > 2000 {
                 return Err("log(message) length cannot exceed 2000 UTF-16 code units".into());
             }
-            log_in_reaction(run_id, source, &input.message)?;
+            log_in_reaction(run_id, source, &input.message).await?;
             None
         }
     };
     if let Some(AfterAction::Delay(condition)) = step.after {
         execution
             .delay(Duration::from_millis(condition.duration_ms))
+            .await
             .map_err(|error| format!("After action: {error}"))?;
     }
     if let Some(description) = description {
@@ -67,18 +81,29 @@ pub(super) fn execute_action(
             source,
             step.message.as_deref().unwrap_or(&description),
         )
+        .await
     } else {
         Ok(())
     }
 }
 
-pub(super) fn wait_condition(
-    execution: &SdkExecution<'_>,
+async fn click(execution: &SdkExecution, point: &ScreenPoint) -> Result<(), String> {
+    let worker = execution.clone();
+    let point = point.clone();
+    IoTaskPool::get()
+        .spawn(async move { click_screen(&worker, &point) })
+        .await
+}
+
+pub(super) async fn wait_condition(
+    execution: &SdkExecution,
     condition: UiCondition,
 ) -> Result<(), String> {
     match condition {
         UiCondition::Delay(condition) => {
-            execution.delay(Duration::from_millis(condition.duration_ms))
+            execution
+                .delay(Duration::from_millis(condition.duration_ms))
+                .await
         }
         UiCondition::Image(condition) => {
             let template = condition.template.clone();
@@ -91,11 +116,12 @@ pub(super) fn wait_condition(
             let started_at = Instant::now();
             let timeout = Duration::from_millis(timeout_ms);
             let poll_interval = Duration::from_millis(poll_interval_ms);
-            let image = ImageCondition::prepare(
-                condition,
-                execution.base_dir,
-                execution.impressions.clone(),
-            )?;
+            let base = execution.base_dir.clone();
+            let store = execution.impressions.clone();
+            let pool = AsyncComputeTaskPool::get();
+            let mut image = pool
+                .spawn(async move { ImageCondition::prepare(condition, &base, store) })
+                .await?;
             loop {
                 execution.check()?;
                 if started_at.elapsed() >= timeout {
@@ -104,7 +130,14 @@ pub(super) fn wait_condition(
                     ));
                 }
                 let poll_started = Instant::now();
-                let matched = image.matches()?;
+                let (probe, result) = pool
+                    .spawn(async move {
+                        let result = image.matches();
+                        (image, result)
+                    })
+                    .await;
+                image = probe;
+                let matched = result?;
                 execution.check()?;
                 if started_at.elapsed() >= timeout {
                     return Err(format!(
@@ -119,7 +152,13 @@ pub(super) fn wait_condition(
                 } else {
                     poll_interval
                 };
-                execution.delay(delay.min(timeout.saturating_sub(started_at.elapsed())))?;
+                execution
+                    .delay(delay.min(timeout.saturating_sub(started_at.elapsed())))
+                    .await?;
+                // Even an over-budget scale search must yield before the next sample.
+                if delay.is_zero() {
+                    bevy::tasks::futures_lite::future::yield_now().await;
+                }
             }
         }
     }
@@ -127,7 +166,7 @@ pub(super) fn wait_condition(
 
 #[cfg(windows)]
 fn drag_screen(
-    execution: &SdkExecution<'_>,
+    execution: &SdkExecution,
     from: &ScreenPoint,
     to: &ScreenPoint,
     duration: Duration,
@@ -186,7 +225,7 @@ fn drag_screen(
             let x = f64::from(from.x) + (f64::from(to.x) - f64::from(from.x)) * fraction;
             let y = f64::from(from.y) + (f64::from(to.y) - f64::from(from.y)) * fraction;
             move_to(x.round() as i32, y.round() as i32)?;
-            execution.delay(POLL_INTERVAL.min(duration.saturating_sub(elapsed)))?;
+            std::thread::sleep(POLL_INTERVAL.min(duration.saturating_sub(elapsed)));
         }
     })();
     // A held button must be released even when movement, waiting or cancellation fails.
@@ -200,7 +239,7 @@ fn drag_screen(
 
 #[cfg(not(windows))]
 fn drag_screen(
-    execution: &SdkExecution<'_>,
+    execution: &SdkExecution,
     _from: &ScreenPoint,
     _to: &ScreenPoint,
     _duration: Duration,

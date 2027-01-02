@@ -1,8 +1,8 @@
 use super::view::{NoticePlacement, cursor_in_window};
 use crate::{
-    controller::ActiveJobState,
+    controller::{ActiveJobState, JobManager},
     job::JobConfig,
-    reaction::{GlobalHotkeys, ReactionRunner},
+    reaction::GlobalHotkeys,
     sensation::editor::Request,
     settings_default_values::{WINDOW_HEIGHT, WINDOW_WIDTH},
 };
@@ -192,7 +192,7 @@ pub(super) fn update_menu(
     state: Res<ActiveJobState>,
     presentation: Res<super::OverlayPresentation>,
     jobs: Res<JobConfig>,
-    runner: Option<Res<ReactionRunner>>,
+    mut manager: ResMut<JobManager>,
     actions: Res<MenuActions>,
     mut requests: MessageWriter<Request>,
     placement: Res<NoticePlacement>,
@@ -214,12 +214,8 @@ pub(super) fn update_menu(
     if over_notice
         && mouse.just_pressed(MouseButton::Middle)
         && let Some(index) = state.current_index()
-        && let Some(runner) = runner.as_deref()
     {
-        let mut updates = runner.updates.lock().unwrap();
-        if updates.dismissible.contains(&index) {
-            updates.dismiss.insert(index);
-        }
+        manager.dismiss(index);
     }
     let within_full_menu = cursor.is_some_and(|cursor| {
         let (over_notice, over_menu) = menu_areas(cursor, center, 1.0, list_height);

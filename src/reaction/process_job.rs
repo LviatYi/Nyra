@@ -13,7 +13,7 @@ use windows_sys::Win32::{
     System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
 };
 
-/// Owned and released on the execution worker, including after a prior crash.
+/// Acquired and released by the same main-thread execution system.
 pub(super) struct ScriptSlot {
     #[cfg(windows)]
     handle: OwnedHandle,

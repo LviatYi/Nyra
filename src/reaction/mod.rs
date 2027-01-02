@@ -6,7 +6,7 @@ pub(crate) mod sdk_types;
 mod storage;
 
 pub(crate) use global_hotkey::GlobalHotkeys;
-pub use runner::{DebugOptions, ReactionRunner};
+pub(crate) use runner::{DebugOptions, Loaded, ReactionRunner, advance, poll_action};
 use sdk_types::{ActionStep, AfterAction, InputAction, ScreenPoint, UiCondition};
 
 use crate::{
@@ -19,10 +19,10 @@ use bevy::{app::AppExit, prelude::*};
 use serde::Deserialize;
 use std::{
     io::Write,
-    path::Path,
+    path::PathBuf,
     sync::{
+        Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -36,18 +36,10 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 pub enum RunState {
     Idle,
     Running,
-    CleaningUp,
     Completed,
     Skipped,
     ScriptFailed(String),
     Failed(String),
-}
-
-#[derive(Clone, Debug)]
-pub struct RunStatus {
-    pub run_id: Option<String>,
-    pub state: RunState,
-    tip_text: Option<(String, String)>,
 }
 
 pub struct ReactionPlugin;
@@ -108,7 +100,6 @@ fn update_runner(
             }
         }
     }
-    runner.poll();
     Ok(())
 }
 
@@ -120,15 +111,16 @@ struct SdkInstruction {
     args: serde_json::Value,
 }
 
-struct SdkExecution<'a> {
-    cancelled: &'a AtomicBool,
+#[derive(Clone)]
+struct SdkExecution {
+    cancelled: Arc<AtomicBool>,
     started_at: Instant,
     timeout: Duration,
-    base_dir: &'a Path,
-    impressions: &'a crate::perception::ImpressionStore,
+    base_dir: PathBuf,
+    impressions: crate::perception::ImpressionStore,
 }
 
-impl SdkExecution<'_> {
+impl SdkExecution {
     fn check(&self) -> Result<(), String> {
         if self.cancelled.load(Ordering::Acquire) {
             return Err("Execution cancelled".into());
@@ -142,16 +134,14 @@ impl SdkExecution<'_> {
         Ok(())
     }
 
-    fn delay(&self, duration: Duration) -> Result<(), String> {
-        let started_at = Instant::now();
-        loop {
+    // The controller polls an action once per update. Yielding parks it until the next frame.
+    async fn delay(&self, duration: Duration) -> Result<(), String> {
+        let started = Instant::now();
+        while started.elapsed() < duration {
             self.check()?;
-            let remaining = duration.saturating_sub(started_at.elapsed());
-            if remaining.is_zero() {
-                return Ok(());
-            }
-            std::thread::sleep(remaining.min(POLL_INTERVAL));
+            bevy::tasks::futures_lite::future::yield_now().await;
         }
+        self.check()
     }
 }
 
@@ -212,8 +202,8 @@ macro_rules! define_sdk {
             }
         }
 
-        fn dispatch_sdk_instruction(
-            execution: &SdkExecution<'_>,
+        async fn dispatch_sdk_instruction(
+            execution: &SdkExecution,
             run_id: &str,
             instruction: SdkInstruction,
         ) -> Result<(), String> {
@@ -226,7 +216,7 @@ macro_rules! define_sdk {
                         let $execution = execution;
                         let $run_id = run_id;
                         let $line = instruction.line;
-                        (|| -> Result<(), String> { $body })()
+                        $body
                     }
                 )*
                 method => Err(format!("Unknown SDK method: {method}")),
@@ -237,7 +227,7 @@ macro_rules! define_sdk {
 
 include!("sdk.rs");
 
-fn click_screen(execution: &SdkExecution<'_>, point: &ScreenPoint) -> Result<(), String> {
+fn click_screen(execution: &SdkExecution, point: &ScreenPoint) -> Result<(), String> {
     execution.check()?;
     #[cfg(windows)]
     unsafe {
@@ -299,35 +289,12 @@ fn click_screen(execution: &SdkExecution<'_>, point: &ScreenPoint) -> Result<(),
     }
 }
 
-fn log_in_reaction(run_id: &str, source: &str, message: &str) -> Result<(), String> {
-    writeln!(
-        std::io::stdout().lock(),
-        "[Reaction {run_id}] [{source}] {message}"
-    )
-    .map_err(|error| format!("Failed to write to host log: {error}"))
-}
-
-fn respond(
-    input: &Option<mpsc::SyncSender<Vec<u8>>>,
-    run_id: &str,
-    request_id: u64,
-    result: Result<(), String>,
-) -> Result<(), String> {
-    let mut response = serde_json::json!({
-        "version": PROTOCOL_VERSION,
-        "runId": run_id,
-        "event": "response",
-        "requestId": request_id,
-        "ok": result.is_ok(),
-    });
-    if let Err(error) = result {
-        response["error"] = error.into();
-    }
-    let mut bytes = serde_json::to_vec(&response).map_err(|error| error.to_string())?;
-    bytes.push(b'\n');
-    input
-        .as_ref()
-        .ok_or("Bun input channel has been closed")?
-        .try_send(bytes)
-        .map_err(|error| format!("Unable to send SDK response: {error}"))
+async fn log_in_reaction(run_id: &str, source: &str, message: &str) -> Result<(), String> {
+    let line = format!("[Reaction {run_id}] [{source}] {message}");
+    bevy::tasks::IoTaskPool::get()
+        .spawn(async move {
+            writeln!(std::io::stdout().lock(), "{line}")
+                .map_err(|e| format!("Failed to write to host log: {e}"))
+        })
+        .await
 }

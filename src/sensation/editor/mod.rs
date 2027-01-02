@@ -9,10 +9,10 @@ use self::{
     state::{Command as Action, Field, set_field},
 };
 use crate::{
-    controller::{ActiveJobState, JobManager, JobProcessing},
+    controller::{ActiveJobState, JobManager, JobProcessing, events::Tasks},
     job::{JobConfig, Jobs},
     perception::ImpressionStore,
-    reaction::{DebugOptions, GlobalHotkeys, ReactionRunner},
+    reaction::{DebugOptions, GlobalHotkeys, Loaded, ReactionRunner},
     sensation::tip_overlay::{BorderPlayback, OverlayPresentation},
 };
 use bevy::{
@@ -171,6 +171,7 @@ fn enter(
     state: Res<ActiveJobState>,
     entry: Res<Entry>,
     runner: Option<Res<ReactionRunner>>,
+    tasks: Option<ResMut<Tasks>>,
     editor: Option<Res<Editor>>,
     inputs: Query<(&ui::Input, &EditableText)>,
     window: Single<&RawHandleWrapper, With<PrimaryWindow>>,
@@ -221,19 +222,14 @@ fn enter(
             Err(error) => return platform::error(owner, &error),
         }
     };
-    if let Some(runner) = runner.as_deref() {
-        let mut updates = runner.updates.lock().unwrap();
-        if updates.executing {
-            drop(updates);
-            return platform::error(owner, "任务正在执行，请稍后重试");
-        }
-        updates.paused = true;
+    if let Some(mut tasks) = tasks {
+        tasks.pause();
     }
     if let Some(editor) = draft {
         commands.insert_resource(editor);
     }
     if let Some(runner) = runner.as_deref() {
-        let snapshot = runner.updates.lock().unwrap().state.clone();
+        let snapshot = runner.snapshot();
         commands.queue(move |world: &mut World| {
             let path = world.resource::<Entry>().0.clone();
             let mut editor = world.resource_mut::<Editor>();
@@ -250,8 +246,7 @@ fn enter(
 
 fn hide(mode: &mut OverlayPresentation, runner: Option<&ReactionRunner>, focus: &mut InputFocus) {
     focus.clear();
-    if let Some(runner) = runner {
-        runner.updates.lock().unwrap().paused = false;
+    if runner.is_some() {
         *mode = OverlayPresentation::Jobs;
     } else {
         *mode = OverlayPresentation::Banner;
@@ -261,7 +256,7 @@ fn hide(mode: &mut OverlayPresentation, runner: Option<&ReactionRunner>, focus: 
 #[derive(Resource)]
 struct Reload {
     path: PathBuf,
-    task: JoinHandle<Result<(ReactionRunner, Jobs, ImpressionStore), String>>,
+    task: JoinHandle<Result<(Loaded, ImpressionStore), String>>,
 }
 
 fn start_reload(world: &mut World) {
@@ -272,8 +267,10 @@ fn start_reload(world: &mut World) {
     let switching_directory = entry.0.parent() != Some(base.as_path());
     let current = world.resource::<ImpressionStore>().clone();
     let previous = world.remove_resource::<ReactionRunner>();
+    let tasks = world.remove_resource::<Tasks>();
     let target = path.clone();
     let task = thread::spawn(move || {
+        drop(tasks);
         if let Some(mut runner) = previous {
             runner.shutdown()?;
         }
@@ -283,8 +280,8 @@ fn start_reload(world: &mut World) {
         } else {
             current
         };
-        let (runner, jobs) = ReactionRunner::new(&target, None, store.clone(), true, debug)?;
-        Ok((runner, jobs, store))
+        let loaded = Loaded::open(&target, None, store.clone(), true, debug)?;
+        Ok((loaded, store))
     });
     world.insert_resource(Reload { path, task });
 }
@@ -302,11 +299,10 @@ fn finish_reload(world: &mut World) {
         .join()
         .unwrap_or_else(|_| Err("策略加载线程异常结束".into()))
     {
-        Ok((runner, jobs, store)) => {
+        Ok((loaded, store)) => {
             world.resource_mut::<Entry>().0 = reload.path;
             world.insert_resource(store);
-            world.insert_resource(JobConfig(jobs));
-            world.insert_resource(runner);
+            loaded.install(world);
             world.resource_mut::<InputFocus>().clear();
             world.resource_mut::<Editor>().feedback("已应用");
             world.insert_resource(OverlayPresentation::Jobs);

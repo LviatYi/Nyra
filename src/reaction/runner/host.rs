@@ -1,574 +1,377 @@
 use super::*;
+use crate::reaction::{MAX_LINE_BYTES, MAX_OUTPUT_BYTES, POLL_INTERVAL, process_job::ProcessJob};
+use bevy::platform::cell::SyncCell;
+use serde::Deserialize;
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    process::{Child, Command, Stdio},
+    sync::mpsc,
+    thread::{self, JoinHandle},
+};
 
-mod flow;
-
-pub(super) struct Host<'a> {
-    pub input: &'a Option<mpsc::SyncSender<Vec<u8>>>,
-    pub events: &'a mpsc::Receiver<WorkerEvent>,
-    pub status: &'a Mutex<RunStatus>,
-    pub cancelled: &'a Arc<AtomicBool>,
-    pub cwd: &'a Path,
-    pub impressions: &'a crate::perception::ImpressionStore,
-    pub updates: Arc<Mutex<Updates>>,
-    pub debug: DebugOptions,
+enum WorkerEvent {
+    Line {
+        bytes: usize,
+        message: Option<RunnerMessage>,
+    },
+    Closed,
+    Error(String),
 }
 
-type CallbackResult<T> = Result<Result<T, String>, String>;
+#[derive(Deserialize)]
+#[serde(
+    tag = "event",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub(super) enum RunnerMessage {
+    Ready {
+        version: u32,
+    },
+    Returned {
+        version: u32,
+        invocation_id: u64,
+        #[serde(default)]
+        value: Value,
+        error: Option<String>,
+    },
+    Stopped {
+        version: u32,
+    },
+    Storage {
+        version: u32,
+        strategy_id: String,
+        operation: storage::Operation,
+    },
+    StartupFailed {
+        version: u32,
+        error: String,
+    },
+    Call {
+        version: u32,
+        run_id: String,
+        request_id: u64,
+        instruction: SdkInstruction,
+    },
+}
 
-struct Runtime<'a> {
-    host: Host<'a>,
-    registry: Registry,
-    storage: storage::Storage,
-    source: EventSource,
-    activations: Vec<flow::Activation>,
-    automatic: std::collections::VecDeque<usize>,
-    actions: Option<NativeActions>,
-    active: Option<ActiveRun>,
-    pending: Option<WorkerCommand>,
-    stopping: Option<Instant>,
-    timeout: Duration,
-    sequence: u64,
-    output_bytes: usize,
+struct ManagedProcess {
+    child: Child,
+    job: Option<ProcessJob>,
+}
+
+impl Drop for ManagedProcess {
+    fn drop(&mut self) {
+        self.child.stdin.take();
+        self.job.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub(super) struct Bun {
+    input: Option<mpsc::SyncSender<Vec<u8>>>,
+    events: SyncCell<Option<mpsc::Receiver<WorkerEvent>>>,
+    process: Option<ManagedProcess>,
+    threads: Vec<JoinHandle<()>>,
     streams: usize,
-    interactive: bool,
-    ready: bool,
+    output_bytes: usize,
 }
 
-impl Host<'_> {
-    pub(super) fn run(
-        self,
-        project: Project,
-        interactive: bool,
-        startup: &mpsc::SyncSender<Result<Jobs, String>>,
-    ) -> Result<(), String> {
-        let Project {
-            registry,
-            jobs,
-            standalone,
-            timeout_ms,
-            namespace,
-            ..
-        } = project;
-        let mut runtime = Runtime {
-            host: self,
-            activations: registry
-                .entries
-                .iter()
-                .map(|_| flow::Activation::default())
-                .collect(),
-            automatic: Default::default(),
-            registry,
-            storage: storage::Storage::default(),
-            source: EventSource::default(),
-            actions: None,
-            active: None,
-            pending: None,
-            stopping: None,
-            timeout: STARTUP_TIMEOUT,
-            sequence: 0,
-            output_bytes: 0,
-            streams: 2,
-            interactive,
-            ready: false,
-        };
-        if !standalone {
-            runtime.storage.open(runtime.host.cwd, &namespace)?;
-            runtime.host.updates.lock().unwrap().state = runtime.storage.snapshot();
-        }
-        let result = runtime.serve(jobs, timeout_ms, startup);
-        if runtime.active.is_some() {
-            runtime.host.status.lock().unwrap().state = RunState::CleaningUp;
-        }
-        runtime.actions.take();
-        if runtime.ready && !runtime.inspecting() {
-            runtime.storage.flush()?;
-        }
-        result
-    }
-}
-
-impl Runtime<'_> {
-    fn inspecting(&self) -> bool {
-        self.host.debug.inspector.is_some()
-    }
-
-    fn serve(
-        &mut self,
-        mut jobs: Jobs,
-        timeout_ms: u64,
-        startup: &mpsc::SyncSender<Result<Jobs, String>>,
-    ) -> Result<(), String> {
-        if self.host.input.is_some() {
-            loop {
-                match self.poll()? {
-                    Some(RunnerMessage::Ready {
-                        version: PROTOCOL_VERSION,
-                    }) => break,
-                    Some(RunnerMessage::StartupFailed {
-                        version: PROTOCOL_VERSION,
-                        error,
-                    }) => {
-                        return Err(format!("Cannot load strategy scripts: {error}"));
-                    }
-                    None if self.stopping.is_none() => {}
-                    _ => return Err("Expected Bun readiness receipt".into()),
-                }
+impl Bun {
+    pub fn start(
+        runtime_dir: &Path,
+        cwd: &Path,
+        project: &Project,
+        debug: DebugOptions,
+    ) -> Result<Self, String> {
+        for name in [
+            "bun.exe",
+            "runner.ts",
+            "project.ts",
+            "sdk.ts",
+            "bun.json",
+            "bunfig.toml",
+        ] {
+            let path = runtime_dir.join(name);
+            if !path.is_file() {
+                return Err(format!(
+                    "Missing runtime file {} distributed with Nyra, please reinstall",
+                    path.display()
+                ));
             }
         }
-        self.timeout = if self.inspecting() {
-            Duration::MAX
-        } else {
-            Duration::from_millis(timeout_ms)
-        };
+        let (event_tx, event_rx) = mpsc::sync_channel(64);
+        let mut bun_config = std::ffi::OsString::from("--config=");
+        bun_config.push(runtime_dir.join("bunfig.toml"));
+        let mut command = Command::new(runtime_dir.join("bun.exe"));
+        if let Some(flag) = debug.inspector {
+            eprintln!(
+                "[Debug] Local Bun inspector enabled. Native steps and SDK actions are simulated and storage changes are discarded."
+            );
+            command.arg(format!("{flag}=127.0.0.1:6499"));
+        }
+        command
+            .arg("--no-install")
+            .arg("--no-env-file")
+            .arg(bun_config)
+            .arg("run")
+            .arg(runtime_dir.join("runner.ts"))
+            .current_dir(cwd)
+            .env_remove("NODE_OPTIONS")
+            .env_remove("BUN_OPTIONS")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
         {
-            let mut updates = self.host.updates.lock().unwrap();
-            for (i, task) in self.registry.entries.iter().enumerate() {
-                updates.priorities.push(task.priority);
-                if task.presentation.is_none()
-                    || !matches!(task.trigger, crate::strategy::Trigger::Interval { .. })
-                {
-                    updates.hidden.insert(i);
-                }
-            }
+            use std::os::windows::process::CommandExt;
+            use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+            command.creation_flags(CREATE_NO_WINDOW);
         }
-        if !self.inspecting() {
-            self.actions = Some(NativeActions::new(
-                self.host.cwd,
-                self.host.cancelled,
-                self.host.impressions,
-            )?);
-        }
-        // for index in 0..jobs.jobs.len() {
-        //     self.invoke(index, Hook::OnStart, Value::Null)??;
-        // }
-        for (index, job) in jobs.jobs.iter_mut().enumerate() {
-            if matches!(
-                self.registry.entries[index].trigger,
-                crate::strategy::Trigger::Interval { .. }
-            ) {
-                self.pulse(index);
-                self.render(index)??;
-                if self.interactive
-                    && self.registry.entries[index].on == crate::strategy::RunOn::AutoEnter
-                {
-                    self.automatic.push_back(index);
-                }
-            }
-            job.tip_mut()
-                .text
-                .clone_from(&self.registry.entries[index].text);
-        }
-        if self.interactive {
-            self.source = EventSource::start(&self.registry, self.host.cwd, self.host.impressions)?;
-        }
-        startup
-            .send(Ok(jobs))
-            .map_err(|_| "Nyra startup was interrupted")?;
-        self.ready = true;
-        self.output_bytes = 0;
-
-        while self.stopping.is_none() {
-            if let Some(WorkerCommand::Run {
-                run_id,
-                strategy_id,
-            }) = self.pending.take()
-            {
-                let outcome = self.run_reaction(&strategy_id, &run_id)?;
-                if self.host.debug.trace {
-                    eprintln!("[Strategy {strategy_id}] {run_id} {outcome:?}");
-                }
-                self.host.status.lock().unwrap().state = outcome;
-                self.output_bytes = 0;
-            }
-            self.run_automatic()?;
-            if self.storage.changed() {
-                self.host.updates.lock().unwrap().state = self.storage.snapshot();
-                for i in 0..self.registry.entries.len() {
-                    if self.presenting(i) {
-                        self.update_tip(i)?;
+        let child = command.spawn().map_err(|error| {
+            format!("Unable to start Bun distributed with the program: {error}")
+        })?;
+        let mut process = ManagedProcess { child, job: None };
+        process.job = Some(ProcessJob::attach(&process.child).map_err(|error| {
+            format!("Unable to add Bun to the process management group: {error}")
+        })?);
+        let (input_tx, input_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+        let input_tx = Some(input_tx);
+        let mut stdin = process.child.stdin.take().unwrap();
+        let stdout = process.child.stdout.take().unwrap();
+        let stderr = process.child.stderr.take().unwrap();
+        let input_events = event_tx.clone();
+        let input_writer = thread::Builder::new()
+            .name("reaction-stdin".into())
+            .spawn(move || {
+                for bytes in input_rx {
+                    if let Err(error) = stdin.write_all(&bytes) {
+                        let _ = input_events.send(WorkerEvent::Error(format!(
+                            "Failed to write to Bun stdin: {error}"
+                        )));
+                        break;
                     }
                 }
-            }
-            self.output_bytes = 0;
-            let signal = self.source.next(&self.host.updates)?;
-            let wait = if let Some((index, signal)) = signal {
-                self.dispatch(index, signal)?;
-                self.output_bytes = 0;
-                Duration::ZERO
-            } else {
-                POLL_INTERVAL
-            };
-            if self.poll_for(wait)?.is_some() {
-                return Err("Unexpected idle Bun message".into());
-            }
-        }
+            })
+            .map_err(|error| format!("Unable to start Bun input thread: {error}"))?;
+        let stdout_events = event_tx.clone();
+        let stdout_reader = thread::Builder::new()
+            .name("reaction-stdout".into())
+            .spawn(move || read_output(stdout, false, stdout_events))
+            .map_err(|error| format!("Unable to read Bun stdout: {error}"))?;
+        let stderr_reader = thread::Builder::new()
+            .name("reaction-stderr".into())
+            .spawn(move || read_output(stderr, true, event_tx))
+            .map_err(|error| format!("Unable to read Bun stderr: {error}"))?;
 
-        self.source = EventSource::default();
-        self.stopping = Some(Instant::now());
-        for index in 0..self.registry.entries.len() {
-            // if let Err(error) = self.invoke(index, Hook::OnStop, Value::Null)? {
-            //     eprintln!("[Strategy {index}] {error}");
-            // }
-        }
-        if self.host.input.is_none() {
-            return Ok(());
-        }
         send_json(
-            self.host.input,
-            json!({"version": PROTOCOL_VERSION, "event": "shutdown"}),
+            &input_tx,
+            json!({
+                "version": PROTOCOL_VERSION,
+                "event": "load",
+                "bindings": project.bindings,
+                "standalone": project.standalone,
+                "pause": debug.inspector == Some("--inspect-brk"),
+            }),
         )?;
+        let mut bun = Self {
+            input: input_tx,
+            events: SyncCell::new(Some(event_rx)),
+            process: Some(process),
+            threads: vec![input_writer, stdout_reader, stderr_reader],
+            streams: 2,
+            output_bytes: 0,
+        };
+        let started = Instant::now();
         loop {
-            match self.poll()? {
-                Some(RunnerMessage::Stopped {
+            if debug.inspector.is_none() && started.elapsed() >= STARTUP_TIMEOUT {
+                return Err("Strategy initialization timed out".into());
+            }
+            match bun.read(POLL_INTERVAL)? {
+                Some(RunnerMessage::Ready {
                     version: PROTOCOL_VERSION,
-                }) => return Ok(()),
-                Some(_) => return Err("Expected Bun shutdown receipt".into()),
+                }) => return Ok(bun),
+                Some(RunnerMessage::StartupFailed {
+                    version: PROTOCOL_VERSION,
+                    error,
+                }) => {
+                    return Err(format!("Cannot load strategy scripts: {error}"));
+                }
                 None => {}
+                _ => return Err("Expected Bun readiness receipt".into()),
             }
         }
     }
 
-    fn poll(&mut self) -> Result<Option<RunnerMessage>, String> {
-        self.poll_for(POLL_INTERVAL)
+    pub fn send(&self, value: Value) -> Result<(), String> {
+        send_json(&self.input, value)
     }
 
-    fn poll_for(&mut self, wait: Duration) -> Result<Option<RunnerMessage>, String> {
-        if self
-            .stopping
-            .is_some_and(|start| start.elapsed() > Duration::from_secs(2))
-        {
-            return Err("Strategy shutdown timed out".into());
+    pub fn respond(
+        &self,
+        run_id: &str,
+        request_id: u64,
+        result: Result<(), String>,
+    ) -> Result<(), String> {
+        let mut response = json!({
+            "version": PROTOCOL_VERSION, "event": "response",
+            "runId": run_id, "requestId": request_id, "ok": result.is_ok(),
+        });
+        if let Err(error) = result {
+            response["error"] = error.into();
         }
-        if let Some(run) = &self.active {
-            SdkExecution {
-                cancelled: self.host.cancelled,
-                started_at: run.started_at,
-                timeout: self.timeout,
-                base_dir: self.host.cwd,
-                impressions: self.host.impressions,
-            }
-            .check()?;
-        }
-        match self.host.events.recv_timeout(wait) {
-            Ok(WorkerEvent::Command(WorkerCommand::Shutdown)) => {
-                self.stopping = Some(Instant::now());
-            }
-            Ok(WorkerEvent::Command(command @ WorkerCommand::Run { .. })) => {
-                if self.pending.is_some() {
-                    return Err("Overlapping reaction requests".into());
+        self.send(response)
+    }
+
+    pub fn reset_output(&mut self) {
+        self.output_bytes = 0;
+    }
+
+    // Only startup and shutdown may wait. Update always passes Duration::ZERO.
+    pub fn read(&mut self, wait: Duration) -> Result<Option<RunnerMessage>, String> {
+        let events = self.events.get().as_ref().unwrap();
+        for _ in 0..64 {
+            match events.recv_timeout(wait) {
+                Ok(WorkerEvent::Error(error)) => return Err(error),
+                Ok(WorkerEvent::Closed) => {
+                    self.streams -= 1;
+                    if self.streams == 0 {
+                        return Err("Resident Bun output channel has been disconnected".into());
+                    }
                 }
-                self.pending = Some(command);
-            }
-            Ok(WorkerEvent::Error(error)) => return Err(error),
-            Ok(WorkerEvent::Closed) => {
-                self.streams -= 1;
-                if self.streams == 0 {
-                    return Err("Resident Bun output channel has been disconnected".into());
+                Ok(WorkerEvent::Line { bytes, message }) => {
+                    self.output_bytes += bytes;
+                    if self.output_bytes > MAX_OUTPUT_BYTES {
+                        return Err("Script cumulative output exceeds 1 MiB".into());
+                    }
+                    if message.is_some() {
+                        return Ok(message);
+                    }
                 }
-            }
-            Ok(WorkerEvent::Line { diagnostic, text }) => {
-                self.output_bytes += text.len();
-                if self.output_bytes > MAX_OUTPUT_BYTES {
-                    return Err("Script cumulative output exceeds 1 MiB".into());
-                }
-                if diagnostic {
-                    let id = self.active.as_ref().map_or("runner", |r| r.run_id.as_str());
-                    eprint!("[Reaction {id}] {text}");
-                } else {
-                    return serde_json::from_str(&text)
-                        .map(Some)
-                        .map_err(|e| format!("Bun protocol error: {e}"));
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("Runner disconnected".into());
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Err("Runner disconnected".into()),
+            if !wait.is_zero() {
+                break;
+            }
         }
         Ok(None)
     }
 
-    fn render(&mut self, index: usize) -> CallbackResult<()> {
-        let strategy = &self.registry.entries[index];
-        let dynamic = strategy.has(Hook::TipText);
-        let conditional = strategy.has(Hook::Visible);
-        let Some(tip) = &strategy.presentation else {
-            return Ok(Ok(()));
-        };
-        let mut presentation = strategy.text.clone();
-        if let Some(crate::strategy::TipText::Static(template)) = &tip.text {
-            let mut parts = template.split("${");
-            presentation = parts.next().unwrap_or_default().to_owned();
-            for part in parts {
-                let Some((key, suffix)) = part.split_once('}') else {
-                    return Ok(Err("Missing closing brace in tip text".into()));
-                };
-                match self
-                    .storage
-                    .access(storage::Operation::Get { key: key.into() })?
-                {
-                    Some(Value::String(text)) => presentation.push_str(&text),
-                    Some(value) => presentation.push_str(&value.to_string()),
-                    None => presentation.push('—'),
-                }
-                presentation.push_str(suffix);
-            }
-        }
-        if conditional {
-            match self.invoke(index, Hook::Visible, Value::Null)? {
-                Ok(Value::Bool(false)) => {
-                    self.host.updates.lock().unwrap().hidden.insert(index);
-                    return Ok(Ok(()));
-                }
-                Ok(Value::Bool(true)) => {}
-                Ok(_) => return Ok(Err("tip.visible must return a boolean".into())),
-                Err(error) => return Ok(Err(error)),
-            }
-        }
-        let text = if dynamic {
-            match self.invoke(index, Hook::TipText, Value::Null)? {
-                Ok(Value::String(text)) if !text.trim().is_empty() => text,
-                Ok(_) => return Ok(Err("tip.text must return non-empty text".into())),
-                Err(error) => return Ok(Err(error)),
-            }
-        } else {
-            presentation
-        };
-        let mut updates = self.host.updates.lock().unwrap();
-        updates.hidden.remove(&index);
-        let strategy = &mut self.registry.entries[index];
-        if strategy.text != text {
-            strategy.text = text.clone();
-            if self.ready && self.interactive {
-                updates.tip_text.insert(index, text);
-            }
-        }
-        Ok(Ok(()))
-    }
-
-    fn run_reaction(&mut self, id: &str, run_id: &str) -> Result<RunState, String> {
-        let Some(index) = self.registry.executable(id) else {
-            return Ok(RunState::ScriptFailed(format!(
-                "No executable reaction for strategy '{id}'"
-            )));
-        };
-        let global = matches!(
-            self.registry.entries[index].trigger,
-            crate::strategy::Trigger::Hotkey { .. }
-        );
-        if global {
-            self.pulse(index);
-        }
-        let slot = if self.inspecting() {
-            None
-        } else {
-            match ScriptSlot::acquire() {
-                Ok(slot) => Some(slot),
-                Err(error) => return Ok(RunState::ScriptFailed(error)),
-            }
-        };
-        self.active = Some(ActiveRun {
-            run_id: run_id.to_owned(),
-            started_at: Instant::now(),
-            next_request_id: 1,
-            _slot: slot,
-        });
-        let event = json!({"runId": run_id});
-        // let selection: Result<Value, String> = self.invoke(index, Hook::OnSelected, event.clone())?;
-        let mut state = self.execute_plan(index, run_id)?;
-        // let mut state = match selection {
-        //     Ok(Value::Bool(false)) => RunState::Skipped,
-        //     Err(error) => RunState::ScriptFailed(error),
-        //     Ok(_) => self.execute_plan(index, run_id)?,
-        // };
-        match &state {
-            RunState::Completed => {
-                // if let Err(error) = self.invoke(index, Hook::OnCompleted, event)? {
-                //     state = RunState::ScriptFailed(error);
-                // }
-            }
-            RunState::ScriptFailed(error) => {
-                let failure = json!({"runId": run_id, "error": error});
-                // if let Err(hook_error) = self.invoke(index, Hook::OnFailed, failure)? {
-                //     eprintln!("[Reaction {run_id}] {hook_error}");
-                // }
-            }
-            _ => {}
-        }
-        if let Err(error) = self.render(index)? {
-            if matches!(state, RunState::ScriptFailed(_)) {
-                eprintln!("[Reaction {run_id}] {error}");
-            } else {
-                state = RunState::ScriptFailed(error);
-            }
-        }
-        if global && state == RunState::Completed {
-            self.show(index, true);
-        }
-        if let RunState::ScriptFailed(error) = &state {
-            eprintln!("[Reaction {run_id}] {error}");
-        }
-        if !self.interactive
-            && !self.host.updates.lock().unwrap().hidden.contains(&index)
-            && !self.registry.entries[index].text.is_empty()
-        {
-            self.host.status.lock().unwrap().tip_text =
-                Some((id.to_owned(), self.registry.entries[index].text.clone()));
-        }
-        self.active.take();
-        Ok(state)
-    }
-
-    fn invoke(&mut self, index: usize, hook: Hook, payload: Value) -> CallbackResult<Value> {
-        let Some(&binding) = self.registry.entries[index].callbacks.get(&hook) else {
-            return Ok(Ok(Value::Null));
-        };
-        self.call(index, hook, binding, payload)
-    }
-
-    fn call(
-        &mut self,
-        index: usize,
-        hook: Hook,
-        binding: usize,
-        payload: Value,
-    ) -> CallbackResult<Value> {
-        let strategy = &self.registry.entries[index];
-        self.sequence += 1;
-        let invocation_id = self.sequence;
+    pub fn shutdown(&mut self) -> Result<(), String> {
+        self.send(json!({"version": PROTOCOL_VERSION, "event": "shutdown"}))?;
         let started = Instant::now();
-        let command = json!({
-            "activation": self.activations[index],
-            "version": PROTOCOL_VERSION, "event": "invoke", "invocationId": invocation_id,
-            "binding": binding, "callback": hook, "payload": payload,
-            "nextRequestId": self.active.as_ref().map(|run| run.next_request_id),
-            "runId": self.active.as_ref().map(|run| &run.run_id),
-        });
-        if self.host.debug.trace {
-            eprintln!("[Strategy {}] {command}", strategy.id);
-        }
-        send_json(self.host.input, command)?;
-        loop {
-            if started.elapsed() >= self.timeout {
-                return Err(format!("Strategy {index}.{hook:?} timed out"));
+        while started.elapsed() < Duration::from_secs(2) {
+            match self.read(POLL_INTERVAL)? {
+                Some(RunnerMessage::Stopped {
+                    version: PROTOCOL_VERSION,
+                }) => return Ok(()),
+                None => {}
+                Some(_) => return Err("Expected Bun shutdown receipt".into()),
             }
-            match self.poll()? {
-                None => continue,
-                Some(RunnerMessage::Returned {
-                    version: PROTOCOL_VERSION,
-                    invocation_id: received,
-                    value,
-                    error,
-                }) if received == invocation_id => {
-                    if self.host.debug.trace {
-                        eprintln!(
-                            "[Strategy {index}] #{received} {hook:?} {:?} result={value} error={error:?}",
-                            started.elapsed()
-                        );
-                    }
-                    return Ok(match error {
-                        Some(error) => Err(format!(
-                            "{}.{hook:?}: {error}",
-                            self.registry.entries[index].id
-                        )),
-                        None => Ok(value),
-                    });
-                }
-                Some(RunnerMessage::Storage {
-                    version: PROTOCOL_VERSION,
-                    strategy_id,
-                    operation,
-                }) if strategy_id == self.registry.entries[index].id => {
-                    let result =
-                        if self.inspecting() && matches!(operation, storage::Operation::Flush) {
-                            Err("Storage cannot be flushed in inspector mode".to_owned())
-                        } else if matches!(hook, Hook::TipText | Hook::Visible)
-                            && !matches!(operation, storage::Operation::Get { .. })
-                        {
-                            Err("Tip callbacks can only read state".to_owned())
-                        } else {
-                            self.storage.access(operation)
-                        };
-                    let mut reply = json!({
-                        "version": PROTOCOL_VERSION, "event": "storageResult", "ok": result.is_ok(),
-                    });
-                    match result {
-                        Ok(Some(data)) => reply["value"] = data,
-                        Ok(None) => {}
-                        Err(error) => reply["error"] = error.into(),
-                    }
-                    send_json(self.host.input, reply)?;
-                }
-                Some(RunnerMessage::Call {
-                    version: PROTOCOL_VERSION,
-                    run_id,
-                    request_id,
-                    instruction,
-                }) if hook == Hook::Execute => {
-                    self.call_sdk(run_id, request_id, instruction)?;
-                }
-                _ => {
-                    return Err(format!(
-                        "Unexpected response for strategy {index}.{hook:?} #{invocation_id}"
-                    ));
-                }
+        }
+        Err("Strategy shutdown timed out".into())
+    }
+}
+
+impl Drop for Bun {
+    fn drop(&mut self) {
+        // Unblock producers before killing the process tree and joining pipe readers.
+        self.events.get().take();
+        self.input.take();
+        self.process.take();
+        for thread in self.threads.drain(..) {
+            if thread.join().is_err() {
+                eprintln!("[Reaction] Bun standard stream thread exited unexpectedly");
             }
         }
     }
+}
 
-    fn call_sdk(
-        &mut self,
-        run_id: String,
-        request_id: u64,
-        instruction: SdkInstruction,
-    ) -> Result<(), String> {
-        let run = self.active.as_mut().ok_or("SDK call without a reaction")?;
-        if run.run_id != run_id
-            || request_id != run.next_request_id
-            || request_id > 9_007_199_254_740_991
+fn send_json(
+    input: &Option<mpsc::SyncSender<Vec<u8>>>,
+    value: serde_json::Value,
+) -> Result<(), String> {
+    let mut bytes = serde_json::to_vec(&value).map_err(|error| error.to_string())?;
+    bytes.push(b'\n');
+    input
+        .as_ref()
+        .ok_or("Bun input channel has been closed")?
+        .try_send(bytes)
+        .map_err(|error| format!("Failed to send resident Bun command: {error}"))
+}
+
+fn read_output(pipe: impl Read, diagnostic: bool, events: mpsc::SyncSender<WorkerEvent>) {
+    let mut reader = BufReader::new(pipe);
+    let max_line_bytes = if diagnostic {
+        MAX_LINE_BYTES
+    } else {
+        MAX_OUTPUT_BYTES
+    };
+    loop {
+        let mut bytes = Vec::new();
+        match reader
+            .by_ref()
+            .take((max_line_bytes + 1) as u64)
+            .read_until(b'\n', &mut bytes)
         {
-            return Err("SDK call run ID or request ID does not match".into());
-        }
-        run.next_request_id += 1;
-        let result = self.native(&run_id, NativeOperation::Sdk(instruction))?;
-        respond(self.host.input, &run_id, request_id, result)
-    }
-
-    fn native(&mut self, run_id: &str, operation: NativeOperation) -> CallbackResult<()> {
-        let run = self
-            .active
-            .as_ref()
-            .ok_or("Native action without a reaction")?;
-        let Some(actions) = &self.actions else {
-            return Ok(match operation {
-                NativeOperation::Sdk(instruction) => {
-                    eprintln!(
-                        "[Preview {run_id}:{}] {} {}",
-                        instruction.line, instruction.method, instruction.args
-                    );
-                    validate_sdk_instruction(&instruction)
-                }
-                NativeOperation::Step { id, action } => {
-                    eprintln!("[Preview {run_id}:{id}] {}", json!(action));
-                    Ok(())
-                }
-            });
-        };
-        actions.send(NativeCall {
-            run_id: run_id.to_owned(),
-            operation,
-            timeout: self.timeout,
-            started_at: run.started_at,
-        })?;
-        loop {
-            match self.actions.as_ref().unwrap().results.try_recv() {
-                Ok(result) => return Ok(result),
-                Err(mpsc::TryRecvError::Disconnected) => return Err("SDK worker exited".into()),
-                Err(mpsc::TryRecvError::Empty) => {}
+            Ok(0) => {
+                let _ = events.send(WorkerEvent::Closed);
+                break;
             }
-            if let Some((index, signal)) = self.source.next(&self.host.updates)? {
-                self.dispatch(index, signal)?;
+            Ok(_) if bytes.len() > max_line_bytes => {
+                let _ = events.send(WorkerEvent::Error(
+                    if diagnostic {
+                        "Script diagnostic line exceeds 16 KiB"
+                    } else {
+                        "Script protocol message exceeds 1 MiB"
+                    }
+                    .into(),
+                ));
+                break;
             }
-            if self.poll()?.is_some() {
-                return Err("Unexpected message while waiting for SDK completion".into());
+            Ok(_) => match String::from_utf8(bytes) {
+                Ok(text) => {
+                    let message = if diagnostic {
+                        eprint!("[Reaction] {text}");
+                        None
+                    } else {
+                        match serde_json::from_str(&text) {
+                            Ok(message) => Some(message),
+                            Err(error) => {
+                                let _ = events.send(WorkerEvent::Error(format!(
+                                    "Bun protocol error: {error}"
+                                )));
+                                break;
+                            }
+                        }
+                    };
+                    if events
+                        .send(WorkerEvent::Line {
+                            bytes: text.len(),
+                            message,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    let _ = events.send(WorkerEvent::Error(
+                        "Script output is not valid UTF-8".into(),
+                    ));
+                    break;
+                }
+            },
+            Err(error) => {
+                let _ = events.send(WorkerEvent::Error(format!(
+                    "Failed to read script output: {error}"
+                )));
+                break;
             }
         }
     }

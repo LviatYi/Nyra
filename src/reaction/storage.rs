@@ -117,11 +117,10 @@ impl Storage {
         self.changed || self.next_expiry.is_some_and(|t| t <= timestamp())
     }
 
-    pub fn snapshot(&mut self) -> std::collections::BTreeMap<String, Value> {
+    pub fn refresh(&mut self) {
         let now = timestamp();
         self.changed = false;
         self.next_expiry = None;
-        let mut snapshot = std::collections::BTreeMap::new();
         if let Some(store) = &mut self.store {
             store.values.retain(|hash, record| {
                 if let Some(expiry) = record.expires {
@@ -131,11 +130,19 @@ impl Storage {
                     }
                     self.next_expiry = Some(self.next_expiry.unwrap_or(expiry).min(expiry));
                 }
-                snapshot.insert(record.key.clone(), record.value.clone());
                 true
             });
         }
-        snapshot
+    }
+
+    pub fn snapshot(&self) -> std::collections::BTreeMap<String, Value> {
+        let now = timestamp();
+        self.store
+            .iter()
+            .flat_map(|store| store.values.values())
+            .filter(|record| record.expires.is_none_or(|t| t > now))
+            .map(|record| (record.key.clone(), record.value.clone()))
+            .collect()
     }
 }
 
